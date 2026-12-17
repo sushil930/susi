@@ -5,6 +5,11 @@ VERSION="${1:?usage: build-rpm.sh <version> [out-dir]}"
 VERSION="${VERSION#v}"
 OUT_DIR="${2:-dist}"
 
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: cargo not found on PATH (install rustup or cargo package)" >&2
+    exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RPM_TOP="$(mktemp -d)"
 trap 'rm -rf "$RPM_TOP"' EXIT

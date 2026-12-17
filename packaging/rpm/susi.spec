@@ -10,9 +10,9 @@ License:        All rights reserved
 URL:            https://github.com/sushil930/susi
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  cargo
 BuildRequires:  gcc
 BuildRequires:  gtk4-devel >= 4.6
+# cargo/rustc may come from either the distro package or rustup on PATH.
 Requires:       (gtk4 >= 4.6 or libgtk-4-1 >= 4.6)
 Requires:       (mpv-libs or libmpv2 or libmpv1)
 Requires:       hicolor-icon-theme
@@ -63,3 +63,7 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/org.susi.Player.svg
 %{_datadir}/icons/hicolor/symbolic/apps/org.susi.Player-symbolic.svg
 %{_datadir}/icons/hicolor/*/apps/org.susi.Player.png
+
+%changelog
+* Thu Dec 17 2026 Sushil <sushil930@users.noreply.github.com> - 0.1.0-1
+- Initial release of Susi GTK4 + libmpv video player
