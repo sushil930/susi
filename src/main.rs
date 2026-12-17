@@ -21,7 +21,8 @@ use mpv::{MpvEvent, MpvPlayer, ensure_c_numeric_locale};
 use utils::{
     ClickZone, PLAYBACK_SPEEDS, PositionStore, TrackInfo, TrackKind, build_playlist_from_paths,
     classify_click_zone, cycle_track_id, find_matching_subtitles, format_speed, format_time,
-    format_track_label, should_resume_position, step_index, step_speed, unique_screenshot_path,
+    format_track_label, should_resume_position, should_reveal_on_motion, step_index, step_speed,
+    unique_screenshot_path,
 };
 
 const APP_ID: &str = "org.fedora.RustPlayer";
@@ -138,7 +139,8 @@ struct PlayerState {
     positions_path: PathBuf,
     last_position_save: Instant,
     hud_visible: bool,
-    hover_count: u32,
+    last_pointer_pos: Option<(f64, f64)>,
+    last_hud_hide: Option<Instant>,
     last_motion: Instant,
     osd_timeout: Option<glib::SourceId>,
     click_timeout: Option<glib::SourceId>,
@@ -173,7 +175,8 @@ impl PlayerState {
             positions_path,
             last_position_save: now,
             hud_visible: true,
-            hover_count: 0,
+            last_pointer_pos: None,
+            last_hud_hide: None,
             last_motion: now,
             osd_timeout: None,
             click_timeout: None,
@@ -332,7 +335,13 @@ fn set_hud_visible(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, visible: boo
     };
 
     if is_pip {
-        state.borrow_mut().hud_visible = visible;
+        {
+            let mut st = state.borrow_mut();
+            st.hud_visible = visible;
+            if !visible {
+                st.last_hud_hide = Some(Instant::now());
+            }
+        }
         ui.exit_pip_btn.set_visible(visible);
         ui.controls_box.set_visible(false);
         ui.gl_area.set_cursor_from_name(None);
@@ -342,7 +351,13 @@ fn set_hud_visible(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, visible: boo
     if already_visible == visible {
         return;
     }
-    state.borrow_mut().hud_visible = visible;
+    {
+        let mut st = state.borrow_mut();
+        st.hud_visible = visible;
+        if !visible {
+            st.last_hud_hide = Some(Instant::now());
+        }
+    }
 
     ui.controls_box.set_visible(visible);
     ui.gl_area
@@ -967,7 +982,6 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
             st.is_pip = true;
             st.pip_dragging = false;
             st.hud_visible = true;
-            st.hover_count = 0;
             st.last_motion = Instant::now();
             if prev_size.is_some() {
                 st.pip_restore_size = prev_size;
@@ -995,7 +1009,6 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
             st.is_pip = false;
             st.pip_dragging = false;
             st.hud_visible = true;
-            st.hover_count = 0;
             st.last_motion = Instant::now();
             st.pip_restore_size
                 .take()
@@ -1139,21 +1152,6 @@ fn handle_mpv_events(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
             MpvEvent::Shutdown => {}
         }
     }
-}
-
-fn register_hover_tracking(widget: &impl IsA<gtk4::Widget>, state: &Rc<RefCell<PlayerState>>) {
-    let motion = EventControllerMotion::new();
-    let st_enter = state.clone();
-    motion.connect_enter(move |_, _, _| {
-        st_enter.borrow_mut().hover_count += 1;
-    });
-    let st_leave = state.clone();
-    motion.connect_leave(move |_| {
-        let mut st = st_leave.borrow_mut();
-        st.hover_count = st.hover_count.saturating_sub(1);
-        st.last_motion = Instant::now();
-    });
-    widget.add_controller(motion);
 }
 
 fn build_ui(
@@ -1481,19 +1479,41 @@ fn build_ui(
         });
     }
 
-    // Track hover on HUD controls and PiP exit button so they stay visible while hovered
-    register_hover_tracking(&controls_box, &state);
-    register_hover_tracking(&exit_pip_btn, &state);
-
-    // Track mouse movement on overlay to show/hide HUD
+    // Capture-phase mouse movement across the whole overlay (video + controls) to show/hide HUD
     {
         let motion = EventControllerMotion::new();
+        motion.set_propagation_phase(PropagationPhase::Capture);
         let ui_m = ui.clone();
         let st_m = state.clone();
-        motion.connect_motion(move |_, _, _| reveal_hud(&ui_m, &st_m));
+        motion.connect_motion(move |_, x, y| {
+            let moved = {
+                let mut st = st_m.borrow_mut();
+                let prev = st.last_pointer_pos;
+                st.last_pointer_pos = Some((x, y));
+                should_reveal_on_motion(prev, (x, y))
+            };
+            if moved {
+                reveal_hud(&ui_m, &st_m);
+            }
+        });
         let ui_e = ui.clone();
         let st_e = state.clone();
-        motion.connect_enter(move |_, _, _| reveal_hud(&ui_e, &st_e));
+        motion.connect_enter(move |_, x, y| {
+            let should_reveal = {
+                let mut st = st_e.borrow_mut();
+                st.last_pointer_pos = Some((x, y));
+                // Ignore synthetic crossing events fired right when hiding controls/cursor.
+                st.last_hud_hide
+                    .is_none_or(|t| t.elapsed() > Duration::from_millis(250))
+            };
+            if should_reveal {
+                reveal_hud(&ui_e, &st_e);
+            }
+        });
+        let st_l = state.clone();
+        motion.connect_leave(move |_| {
+            st_l.borrow_mut().last_pointer_pos = None;
+        });
         overlay.add_controller(motion);
     }
 
@@ -2019,6 +2039,14 @@ fn build_ui(
                     }
 
                     let guard = st.borrow();
+                    let slider_active = ui_weak
+                        .seek_scale
+                        .state_flags()
+                        .contains(gtk4::StateFlags::ACTIVE)
+                        || ui_weak
+                            .vol_scale
+                            .state_flags()
+                            .contains(gtk4::StateFlags::ACTIVE);
                     let save_due = guard.current_path.is_some()
                         && guard.file_loaded
                         && !guard.is_paused
@@ -2026,7 +2054,7 @@ fn build_ui(
                             >= Duration::from_secs(POSITION_SAVE_INTERVAL_SECS);
                     let hide_due = guard.has_video
                         && !guard.is_paused
-                        && guard.hover_count == 0
+                        && !slider_active
                         && !is_any_popover_open(&ui_weak)
                         && guard.last_motion.elapsed().as_secs_f64() >= HUD_HIDE_DELAY_SECS;
                     (guard.has_video, guard.is_paused, save_due, hide_due)

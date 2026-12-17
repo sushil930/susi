@@ -216,6 +216,14 @@ pub fn classify_click_zone(x: f64, width: f64) -> ClickZone {
     }
 }
 
+/// Returns `true` when the pointer actually moved beyond jitter (> 1.5 px).
+pub fn should_reveal_on_motion(prev: Option<(f64, f64)>, next: (f64, f64)) -> bool {
+    let Some((px, py)) = prev else {
+        return false;
+    };
+    (next.0 - px).hypot(next.1 - py) > 1.5
+}
+
 /// Returns `true` when `position_secs` is worth remembering and resuming later.
 pub fn should_resume_position(position_secs: f64, duration_secs: f64) -> bool {
     if !position_secs.is_finite() || position_secs < MIN_RESUME_SECS {
@@ -602,5 +610,14 @@ mod tests {
         assert_eq!(cycle_track_id(&[1, 2], Some(2), false), Some(1));
         assert_eq!(cycle_track_id(&[1, 2], None, false), Some(1));
         assert_eq!(cycle_track_id(&[], None, false), None);
+    }
+
+    #[test]
+    fn should_reveal_on_motion_requires_real_pointer_movement() {
+        assert!(!should_reveal_on_motion(None, (100.0, 100.0)));
+        assert!(!should_reveal_on_motion(Some((100.0, 100.0)), (100.0, 100.0)));
+        assert!(!should_reveal_on_motion(Some((100.0, 100.0)), (100.5, 100.4)));
+        assert!(should_reveal_on_motion(Some((100.0, 100.0)), (104.0, 100.0)));
+        assert!(should_reveal_on_motion(Some((100.0, 100.0)), (100.0, 103.0)));
     }
 }
