@@ -25,7 +25,8 @@ use utils::{
     unique_screenshot_path,
 };
 
-const APP_ID: &str = "org.fedora.RustPlayer";
+const APP_ID: &str = "org.susi.Player";
+const APP_NAME: &str = "Susi";
 const SEEK_STEP_SECS: f64 = 10.0;
 const DEFAULT_WIDTH: i32 = 980;
 const DEFAULT_HEIGHT: i32 = 580;
@@ -38,78 +39,259 @@ const PIP_DRAG_THRESHOLD_PX: f64 = 6.0;
 const EMPTY_LOGO_PNG: &[u8] =
     include_bytes!("../logo-package/png/mark-white-transparent/logo-mark-white-256x256.png");
 
+// Astryx Design System (Dark Token Scale) translated to GTK4 CSS:
+// - Surfaces: body #111112 -> surface/card #1F1F22 -> popover #28292C
+// - Accent: #0171E3 (hover #2694FE, muted rgba(0,130,251,0.25))
+// - Text/Icon: primary #DFE2E5, secondary #B0B5BB, disabled #6F747C
+// - Shape: concentric 12px container -> 8px element -> 9999px pill
+// - Spacing: 4px base scale (4, 6, 8, 12, 16, 24)
 const APP_CSS: &str = r#"
+window.susi-window {
+    background-color: #111112;
+    color: #DFE2E5;
+}
+
+headerbar.susi-header {
+    background-color: #111112;
+    color: #DFE2E5;
+    border-bottom: 1px solid rgba(242, 244, 246, 0.10);
+    box-shadow: none;
+    padding: 4px 12px;
+    min-height: 44px;
+}
+
+headerbar.susi-header .title {
+    color: #DFE2E5;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+headerbar.susi-header button,
+headerbar.susi-header togglebutton {
+    color: #DFE2E5;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0 6px;
+}
+
+headerbar.susi-header button:hover,
+headerbar.susi-header togglebutton:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+headerbar.susi-header button:active,
+headerbar.susi-header togglebutton:active {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+headerbar.susi-header togglebutton:checked {
+    background-color: rgba(0, 130, 251, 0.25);
+    color: #3E9EFB;
+    border-color: rgba(38, 148, 254, 0.35);
+}
+
 .video-stage {
-    background-color: #0b0b0e;
+    background-color: #111112;
 }
 
 .empty-state {
-    color: rgba(255, 255, 255, 0.55);
+    color: #B0B5BB;
 }
 
 .empty-logo {
-    opacity: 0.72;
+    opacity: 0.88;
+}
+
+.empty-heading {
+    color: #DFE2E5;
+    font-size: 22px;
+    font-weight: 700;
+}
+
+.empty-subtitle {
+    color: #B0B5BB;
+    font-size: 13px;
+}
+
+.empty-hints {
+    color: #6F747C;
+    font-size: 12px;
+    margin-top: 8px;
+}
+
+button.btn-primary {
+    background-color: #0171E3;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+button.btn-primary:hover {
+    background-color: #2694FE;
+}
+
+button.btn-primary:active {
+    background-color: #0064E0;
+}
+
+button:focus-visible,
+togglebutton:focus-visible,
+menubutton > button:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px rgba(1, 113, 227, 0.50);
 }
 
 .control-dock {
-    background-color: rgba(20, 20, 26, 0.84);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-    padding: 8px 14px;
-    color: #ffffff;
+    background-color: rgba(31, 31, 34, 0.92);
+    border: 1px solid rgba(242, 244, 246, 0.10);
+    border-radius: 12px;
+    padding: 8px 12px;
+    color: #DFE2E5;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.20), 0 2px 12px rgba(0, 0, 0, 0.25);
 }
 
 .control-dock button,
 .control-dock togglebutton,
 .control-dock menubutton > button {
-    color: #f2f2f2;
-    border-radius: 9999px;
+    color: #DFE2E5;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
     min-width: 32px;
     min-height: 32px;
+    padding: 0 4px;
 }
 
 .control-dock button:hover,
 .control-dock togglebutton:hover,
 .control-dock menubutton > button:hover {
-    background-color: rgba(255, 255, 255, 0.14);
+    background-color: rgba(255, 255, 255, 0.05);
 }
 
-.play-primary {
-    background-color: #3584e4;
-    color: #ffffff;
-    min-width: 40px;
-    min-height: 40px;
+.control-dock button:active,
+.control-dock togglebutton:active,
+.control-dock menubutton > button:active {
+    background-color: rgba(255, 255, 255, 0.10);
 }
 
-.play-primary:hover {
-    background-color: #4a95eb;
+.control-dock togglebutton:checked {
+    background-color: rgba(0, 130, 251, 0.25);
+    color: #3E9EFB;
+}
+
+.control-dock button:disabled,
+.control-dock menubutton > button:disabled {
+    color: #6F747C;
+}
+
+.control-dock button.play-primary {
+    background-color: #0171E3;
+    color: #FFFFFF;
+    border-radius: 9999px;
+    min-width: 36px;
+    min-height: 36px;
+}
+
+.control-dock button.play-primary:hover {
+    background-color: #2694FE;
+}
+
+.control-dock button.play-primary:active {
+    background-color: #0064E0;
 }
 
 .speed-btn > button {
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #DFE2E5;
     padding: 0 8px;
     font-size: 12px;
+    font-weight: 600;
     font-feature-settings: "tnum";
 }
 
 .time-label {
     font-size: 12px;
     font-feature-settings: "tnum";
-    color: rgba(255, 255, 255, 0.85);
-    margin-left: 6px;
+    color: #B0B5BB;
+    margin-left: 8px;
+}
+
+scale.susi-slider trough {
+    background-color: #5A5E66;
+    border-radius: 9999px;
+    min-height: 4px;
+}
+
+scale.susi-slider highlight {
+    background-color: #0171E3;
+    border-radius: 9999px;
+}
+
+scale.susi-slider slider {
+    background-color: #FFFFFF;
+    border: 1px solid rgba(0, 0, 0, 0.30);
+    border-radius: 9999px;
+    min-width: 12px;
+    min-height: 12px;
+    margin: -4px 0;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+scale.susi-slider:hover slider {
+    min-width: 14px;
+    min-height: 14px;
+    margin: -5px 0;
+    box-shadow: 0 0 0 2px rgba(1, 113, 227, 0.35);
 }
 
 .osd-badge {
-    background-color: rgba(20, 20, 26, 0.88);
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.15);
+    background-color: rgba(40, 41, 44, 0.94);
+    color: #DFE2E5;
+    border: 1px solid rgba(242, 244, 246, 0.14);
     border-radius: 9999px;
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.20), 0 2px 12px rgba(0, 0, 0, 0.25);
+}
+
+popover.susi-popover > contents {
+    background-color: #28292C;
+    color: #DFE2E5;
+    border: 1px solid rgba(242, 244, 246, 0.12);
+    border-radius: 12px;
+    padding: 6px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.20), 0 2px 12px rgba(0, 0, 0, 0.25);
 }
 
 .track-menu-box {
-    padding: 6px;
-    min-width: 210px;
+    padding: 4px;
+    min-width: 220px;
+}
+
+.menu-section-title {
+    color: #B0B5BB;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+}
+
+.track-menu-box checkbutton,
+.track-menu-box button {
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: #DFE2E5;
+}
+
+.track-menu-box checkbutton:hover,
+.track-menu-box button:hover {
+    background-color: rgba(255, 255, 255, 0.05);
 }
 "#;
 
@@ -207,9 +389,18 @@ struct PlayerUi {
 }
 
 fn default_positions_path() -> PathBuf {
-    glib::user_data_dir()
-        .join("fedora-player")
-        .join("positions.tsv")
+    let data_dir = glib::user_data_dir();
+    let susi_path = data_dir.join("susi").join("positions.tsv");
+    if !susi_path.exists() {
+        let legacy_path = data_dir.join("fedora-player").join("positions.tsv");
+        if legacy_path.exists() {
+            if let Some(parent) = susi_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&legacy_path, &susi_path);
+        }
+    }
+    susi_path
 }
 
 fn load_embedded_logo_texture() -> Option<Texture> {
@@ -436,8 +627,7 @@ fn load_video_with_seek(
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .or_else(|| file.basename().map(|b| b.to_string_lossy().into_owned()))
     {
-        ui.window
-            .set_title(Some(&format!("{name} — Fedora Rust Player")));
+        ui.window.set_title(Some(&format!("{name} — {APP_NAME}")));
     }
 
     let pending_subs = local_path
@@ -712,7 +902,18 @@ fn build_audio_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popov
         .css_classes(["track-menu-box"])
         .build();
 
-    let popover = Popover::builder().child(&container).build();
+    let heading = Label::builder()
+        .label("Audio Track")
+        .halign(Align::Start)
+        .css_classes(["menu-section-title"])
+        .build();
+    container.append(&heading);
+    container.append(&Separator::new(Orientation::Horizontal));
+
+    let popover = Popover::builder()
+        .child(&container)
+        .css_classes(["susi-popover"])
+        .build();
     attach_popover_motion_reset(&popover, state);
 
     let mpv = state.borrow().mpv.clone();
@@ -811,7 +1012,18 @@ fn build_subtitle_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Po
         .css_classes(["track-menu-box"])
         .build();
 
-    let popover = Popover::builder().child(&container).build();
+    let heading = Label::builder()
+        .label("Subtitles")
+        .halign(Align::Start)
+        .css_classes(["menu-section-title"])
+        .build();
+    container.append(&heading);
+    container.append(&Separator::new(Orientation::Horizontal));
+
+    let popover = Popover::builder()
+        .child(&container)
+        .css_classes(["susi-popover"])
+        .build();
     attach_popover_motion_reset(&popover, state);
 
     let mpv = state.borrow().mpv.clone();
@@ -894,7 +1106,18 @@ fn build_speed_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popov
         .css_classes(["track-menu-box"])
         .build();
 
-    let popover = Popover::builder().child(&container).build();
+    let heading = Label::builder()
+        .label("Playback Speed")
+        .halign(Align::Start)
+        .css_classes(["menu-section-title"])
+        .build();
+    container.append(&heading);
+    container.append(&Separator::new(Orientation::Horizontal));
+
+    let popover = Popover::builder()
+        .child(&container)
+        .css_classes(["susi-popover"])
+        .build();
     attach_popover_motion_reset(&popover, state);
 
     let current_speed = state.borrow().current_speed;
@@ -1154,6 +1377,27 @@ fn handle_mpv_events(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
+fn open_video_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let filter = FileFilter::new();
+    filter.set_name(Some("Video Files"));
+    filter.add_mime_type("video/*");
+    let filters = gio::ListStore::new::<FileFilter>();
+    filters.append(&filter);
+
+    let dialog = FileDialog::builder()
+        .title("Select a Video")
+        .filters(&filters)
+        .build();
+
+    let ui_i = ui.clone();
+    let st_i = state.clone();
+    dialog.open(Some(&ui.window), gio::Cancellable::NONE, move |res| {
+        if let Ok(file) = res {
+            open_files(&[file], &ui_i, &st_i);
+        }
+    });
+}
+
 fn build_ui(
     app: &Application,
     initial_files: &[gio::File],
@@ -1173,7 +1417,7 @@ fn build_ui(
     let empty_icon = match load_embedded_logo_texture() {
         Some(tex) => Image::builder()
             .paintable(&tex)
-            .pixel_size(96)
+            .pixel_size(88)
             .css_classes(["empty-logo"])
             .build(),
         None => Image::builder()
@@ -1181,11 +1425,29 @@ fn build_ui(
             .pixel_size(72)
             .build(),
     };
+    let empty_heading = Label::builder()
+        .label(APP_NAME)
+        .css_classes(["empty-heading"])
+        .build();
     let empty_text = match &init_err {
         Some(err) => format!("Unable to start playback engine: {err}"),
-        None => "Drop a video here or click Open".to_string(),
+        None => "Drop a video or subtitle file here, or open one to play".to_string(),
     };
-    let empty_title = Label::new(Some(&empty_text));
+    let empty_subtitle = Label::builder()
+        .label(&empty_text)
+        .css_classes(["empty-subtitle"])
+        .build();
+    let empty_open_btn = Button::builder()
+        .label("Open Video")
+        .halign(Align::Center)
+        .margin_top(4)
+        .css_classes(["btn-primary"])
+        .build();
+    let empty_hints = Label::builder()
+        .label("Space Play · A Audio · V Subtitles · I PiP · F Fullscreen")
+        .css_classes(["empty-hints"])
+        .build();
+
     let empty_inner = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(12)
@@ -1194,7 +1456,12 @@ fn build_ui(
         .css_classes(["empty-state"])
         .build();
     empty_inner.append(&empty_icon);
-    empty_inner.append(&empty_title);
+    empty_inner.append(&empty_heading);
+    empty_inner.append(&empty_subtitle);
+    if init_err.is_none() {
+        empty_inner.append(&empty_open_btn);
+        empty_inner.append(&empty_hints);
+    }
 
     let empty_overlay = GtkBox::builder()
         .orientation(Orientation::Vertical)
@@ -1253,16 +1520,19 @@ fn build_ui(
         .tooltip_text("Loop Video")
         .build();
 
-    let header = HeaderBar::new();
+    let header = HeaderBar::builder()
+        .css_classes(["susi-header"])
+        .build();
     header.pack_start(&open_btn);
     header.pack_end(&loop_btn);
     header.pack_end(&shot_btn);
     header.pack_end(&pip_btn);
 
-    // Floating control dock
+    // Floating control dock (Astryx Toolbar surface + concentric spacing)
     let seek_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1000.0, 1.0);
     seek_scale.set_draw_value(false);
     seek_scale.set_hexpand(true);
+    seek_scale.add_css_class("susi-slider");
 
     let prev_btn = Button::builder()
         .icon_name("media-skip-backward-symbolic")
@@ -1327,7 +1597,8 @@ fn build_ui(
     let vol_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
     vol_scale.set_value(0.8);
     vol_scale.set_draw_value(false);
-    vol_scale.set_size_request(90, -1);
+    vol_scale.set_size_request(88, -1);
+    vol_scale.add_css_class("susi-slider");
 
     let time_label = Label::builder()
         .label("00:00 / 00:00")
@@ -1356,12 +1627,12 @@ fn build_ui(
 
     let controls_box = GtkBox::builder()
         .orientation(Orientation::Vertical)
-        .spacing(4)
+        .spacing(8)
         .halign(Align::Fill)
         .valign(Align::End)
-        .margin_start(18)
-        .margin_end(18)
-        .margin_bottom(14)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_bottom(16)
         .css_classes(["control-dock"])
         .build();
     controls_box.append(&seek_scale);
@@ -1376,10 +1647,11 @@ fn build_ui(
 
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Fedora Rust Player")
+        .title(APP_NAME)
         .icon_name(APP_ID)
         .default_width(DEFAULT_WIDTH)
         .default_height(DEFAULT_HEIGHT)
+        .css_classes(["susi-window"])
         .titlebar(&header)
         .child(&overlay)
         .build();
@@ -1667,30 +1939,16 @@ fn build_ui(
         }));
     }
 
-    // Open file dialog
+    // Open file dialog (header button + empty state primary CTA)
     {
         let ui_open = ui.clone();
         let st_open = state.clone();
-        open_btn.connect_clicked(move |_| {
-            let filter = FileFilter::new();
-            filter.set_name(Some("Video Files"));
-            filter.add_mime_type("video/*");
-            let filters = gio::ListStore::new::<FileFilter>();
-            filters.append(&filter);
-
-            let dialog = FileDialog::builder()
-                .title("Select a Video")
-                .filters(&filters)
-                .build();
-
-            let ui_i = ui_open.clone();
-            let st_i = st_open.clone();
-            dialog.open(Some(&ui_open.window), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    open_files(&[file], &ui_i, &st_i);
-                }
-            });
-        });
+        open_btn.connect_clicked(move |_| open_video_dialog(&ui_open, &st_open));
+    }
+    {
+        let ui_open = ui.clone();
+        let st_open = state.clone();
+        empty_open_btn.connect_clicked(move |_| open_video_dialog(&ui_open, &st_open));
     }
 
     // Transport buttons
