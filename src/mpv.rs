@@ -64,6 +64,7 @@ struct MpvRenderParam {
 struct MpvOpenGlInitParams {
     get_proc_address: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
     get_proc_address_ctx: *mut c_void,
+    extra_exts: *const c_char,
 }
 
 #[repr(C)]
@@ -152,9 +153,13 @@ unsafe fn load_symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, St
 fn mpv_fns() -> Result<&'static MpvFns, String> {
     static LIB: OnceLock<Result<MpvFns, String>> = OnceLock::new();
     LIB.get_or_init(|| unsafe {
-        let handle = dlopen(c"libmpv.so.2".as_ptr(), RTLD_NOW | RTLD_LOCAL);
+        let handle = [c"libmpv.so.2", c"libmpv.so.1"]
+            .into_iter()
+            .map(|name| dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL))
+            .find(|h| !h.is_null())
+            .unwrap_or(ptr::null_mut());
         if handle.is_null() {
-            return Err("libmpv.so.2 not found on system".into());
+            return Err("libmpv (libmpv.so.2 / libmpv.so.1) not found on system".into());
         }
         Ok(MpvFns {
             #[cfg(test)]
@@ -399,6 +404,7 @@ impl MpvPlayer {
         let mut init_params = MpvOpenGlInitParams {
             get_proc_address: Some(get_proc_address),
             get_proc_address_ctx: ptr::null_mut(),
+            extra_exts: ptr::null(),
         };
         let mut params = [
             MpvRenderParam {
@@ -810,8 +816,8 @@ mod tests {
     #[test]
     fn mpv_loads_and_supports_core_properties() {
         let _guard = MPV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let player = MpvPlayer::new().expect("libmpv.so.2 should initialize");
-        assert!(player.client_api_version() >= (2 << 16));
+        let player = MpvPlayer::new().expect("libmpv should initialize");
+        assert!(player.client_api_version() >= ((1 << 16) | 109));
 
         player.set_speed(1.5);
         assert!((player.speed() - 1.5).abs() < 0.01);
@@ -904,7 +910,7 @@ mod tests {
                 "-c:v",
                 "libvpx",
                 "-c:a",
-                "aac",
+                "libvorbis",
                 "-c:s",
                 "srt",
                 "-metadata:s:a:0",

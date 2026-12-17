@@ -1,0 +1,44 @@
+pkgname=susi
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight GTK4 and libmpv video player"
+arch=('x86_64')
+url="https://github.com/sushil930/susi"
+license=('LicenseRef-Custom')
+depends=('gtk4' 'mpv' 'libglvnd' 'hicolor-icon-theme')
+makedepends=('rust' 'cargo')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/sushil930/susi/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-targets
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm 755 target/release/susi "$pkgdir/usr/bin/susi"
+  install -Dm 644 assets/org.susi.Player.desktop \
+    "$pkgdir/usr/share/applications/org.susi.Player.desktop"
+  install -Dm 644 assets/icons/hicolor/scalable/apps/org.susi.Player.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.susi.Player.svg"
+  install -Dm 644 assets/icons/hicolor/symbolic/apps/org.susi.Player-symbolic.svg \
+    "$pkgdir/usr/share/icons/hicolor/symbolic/apps/org.susi.Player-symbolic.svg"
+  for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+    install -Dm 644 "assets/icons/hicolor/${size}/apps/org.susi.Player.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}/apps/org.susi.Player.png"
+  done
+}

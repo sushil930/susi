@@ -12,9 +12,10 @@ use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
-    DropTarget, EventControllerKey, EventControllerMotion, EventSequenceState, FileDialog,
-    FileFilter, GLArea, GestureClick, GestureDrag, HeaderBar, Image, Label, MenuButton,
-    Orientation, Overlay, Popover, PropagationPhase, Scale, Separator, ToggleButton, gio,
+    DropTarget, EventControllerKey, EventControllerMotion, EventSequenceState, FileChooserAction,
+    FileChooserNative, FileFilter, GLArea, GestureClick, GestureDrag, HeaderBar, Image, Label,
+    MenuButton, Orientation, Overlay, Popover, PropagationPhase, ResponseType, Scale, Separator,
+    ToggleButton, gio,
 };
 
 use mpv::{MpvEvent, MpvPlayer, ensure_c_numeric_locale};
@@ -36,8 +37,7 @@ const CLICK_DEBOUNCE_MS: u64 = 250;
 const HUD_HIDE_DELAY_SECS: f64 = 2.5;
 const POSITION_SAVE_INTERVAL_SECS: u64 = 5;
 const PIP_DRAG_THRESHOLD_PX: f64 = 6.0;
-const EMPTY_LOGO_PNG: &[u8] =
-    include_bytes!("../logo-package/png/mark-white-transparent/logo-mark-white-256x256.png");
+const EMPTY_LOGO_PNG: &[u8] = include_bytes!("../assets/susi-logo-256.png");
 
 // Astryx Design System (Dark Token Scale) translated to GTK4 CSS:
 // - Surfaces: body #111112 -> surface/card #1F1F22 -> popover #28292C
@@ -408,9 +408,10 @@ fn load_embedded_logo_texture() -> Option<Texture> {
     Texture::from_bytes(&bytes).ok()
 }
 
+#[allow(deprecated)]
 fn load_css() {
     let provider = CssProvider::new();
-    provider.load_from_string(APP_CSS);
+    provider.load_from_data(APP_CSS);
     if let Some(display) = Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
@@ -962,6 +963,7 @@ fn build_audio_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popov
     popover
 }
 
+#[allow(deprecated)]
 fn open_subtitle_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     let filter = FileFilter::new();
     filter.set_name(Some("Subtitle Files"));
@@ -969,19 +971,21 @@ fn open_subtitle_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
         filter.add_pattern(&format!("*.{ext}"));
         filter.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
     }
-    let filters = gio::ListStore::new::<FileFilter>();
-    filters.append(&filter);
 
-    let dialog = FileDialog::builder()
+    let dialog = FileChooserNative::builder()
         .title("Select a Subtitle File")
-        .filters(&filters)
+        .action(FileChooserAction::Open)
+        .transient_for(&ui.window)
+        .modal(true)
         .build();
+    dialog.add_filter(&filter);
 
+    let holder: Rc<RefCell<Option<FileChooserNative>>> = Rc::new(RefCell::new(Some(dialog.clone())));
     let ui_c = ui.clone();
     let st_c = state.clone();
-    dialog.open(Some(&ui.window), gio::Cancellable::NONE, move |res| {
-        if let Ok(file) = res {
-            if let Some(path) = file.path() {
+    dialog.connect_response(move |d, resp| {
+        if resp == ResponseType::Accept {
+            if let Some(path) = d.file().and_then(|f| f.path()) {
                 let path_str = path.to_string_lossy().into_owned();
                 let mpv = st_c.borrow().mpv.clone();
                 let added = mpv
@@ -1002,7 +1006,9 @@ fn open_subtitle_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
                 }
             }
         }
+        *holder.borrow_mut() = None;
     });
+    dialog.show();
 }
 
 fn build_subtitle_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popover {
@@ -1377,25 +1383,42 @@ fn handle_mpv_events(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
+#[allow(deprecated)]
 fn open_video_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     let filter = FileFilter::new();
     filter.set_name(Some("Video Files"));
     filter.add_mime_type("video/*");
-    let filters = gio::ListStore::new::<FileFilter>();
-    filters.append(&filter);
 
-    let dialog = FileDialog::builder()
+    let dialog = FileChooserNative::builder()
         .title("Select a Video")
-        .filters(&filters)
+        .action(FileChooserAction::Open)
+        .select_multiple(true)
+        .transient_for(&ui.window)
+        .modal(true)
         .build();
+    dialog.add_filter(&filter);
 
+    let holder: Rc<RefCell<Option<FileChooserNative>>> = Rc::new(RefCell::new(Some(dialog.clone())));
     let ui_i = ui.clone();
     let st_i = state.clone();
-    dialog.open(Some(&ui.window), gio::Cancellable::NONE, move |res| {
-        if let Ok(file) = res {
-            open_files(&[file], &ui_i, &st_i);
+    dialog.connect_response(move |d, resp| {
+        if resp == ResponseType::Accept {
+            let model = d.files();
+            let mut files = Vec::new();
+            for i in 0..model.n_items() {
+                if let Some(obj) = model.item(i) {
+                    if let Ok(file) = obj.downcast::<gio::File>() {
+                        files.push(file);
+                    }
+                }
+            }
+            if !files.is_empty() {
+                open_files(&files, &ui_i, &st_i);
+            }
         }
+        *holder.borrow_mut() = None;
     });
+    dialog.show();
 }
 
 fn build_ui(

@@ -1,0 +1,250 @@
+name: Release Susi for Linux
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  ubuntu-deb-tarball:
+    name: Build Debian/Ubuntu (.deb) & Universal Tarball (.tar.gz)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libmpv1 \
+            ffmpeg \
+            desktop-file-utils \
+            dpkg-dev \
+            pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Validate desktop entry
+        run: desktop-file-validate assets/org.susi.Player.desktop
+
+      - name: Build .deb package
+        run: bash packaging/deb/build-deb.sh "${{ steps.ver.outputs.version }}" target/release/susi dist
+
+      - name: Verify .deb package metadata and installation
+        run: |
+          dpkg-deb --info dist/susi_${{ steps.ver.outputs.version }}_amd64.deb
+          dpkg-deb --contents dist/susi_${{ steps.ver.outputs.version }}_amd64.deb
+          sudo apt-get install -y ./dist/susi_${{ steps.ver.outputs.version }}_amd64.deb
+          command -v susi
+          desktop-file-validate /usr/share/applications/org.susi.Player.desktop
+
+      - name: Build universal Linux tarball
+        run: bash packaging/linux/build-tarball.sh "${{ steps.ver.outputs.version }}" target/release/susi dist
+
+      - name: Verify universal tarball install and uninstall
+        run: |
+          TMP_EXT="$(mktemp -d)"
+          TMP_PREFIX="$(mktemp -d)"
+          tar -xzf "dist/susi-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz" -C "$TMP_EXT"
+          "$TMP_EXT/susi-${{ steps.ver.outputs.version }}-linux-x86_64/install.sh" --prefix "$TMP_PREFIX"
+          test -x "$TMP_PREFIX/bin/susi"
+          desktop-file-validate "$TMP_PREFIX/share/applications/org.susi.Player.desktop"
+          "$TMP_EXT/susi-${{ steps.ver.outputs.version }}-linux-x86_64/uninstall.sh" --prefix "$TMP_PREFIX"
+          test ! -e "$TMP_PREFIX/bin/susi"
+          rm -rf "$TMP_EXT" "$TMP_PREFIX"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb-tarball
+          path: dist/*
+
+  fedora-rpm:
+    name: Build Fedora/RHEL/openSUSE (.rpm)
+    runs-on: ubuntu-24.04
+    container: fedora:41
+    steps:
+      - name: Install container dependencies
+        run: |
+          dnf install -y \
+            gcc \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            mpv-libs \
+            ffmpeg-free \
+            desktop-file-utils \
+            rpm-build \
+            curl \
+            ca-certificates \
+            git \
+            tar \
+            gzip \
+            xz \
+            findutils
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Build .rpm package
+        run: bash packaging/rpm/build-rpm.sh "${{ steps.ver.outputs.version }}" dist
+
+      - name: Verify .rpm metadata and installation
+        run: |
+          RPM_FILE="$(echo dist/susi-*.rpm)"
+          rpm -qpi "$RPM_FILE"
+          rpm -qpl "$RPM_FILE"
+          rpm -qpR "$RPM_FILE"
+          dnf install -y "$RPM_FILE"
+          command -v susi
+          desktop-file-validate /usr/share/applications/org.susi.Player.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: dist/*.rpm
+
+  arch-pkg:
+    name: Build Arch Linux (.pkg.tar.zst)
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install Arch build & test dependencies
+        run: |
+          pacman -Syu --noconfirm \
+            base-devel \
+            rust \
+            gtk4 \
+            mpv \
+            ffmpeg \
+            desktop-file-utils \
+            git
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Build Arch package
+        run: bash packaging/arch/build-arch.sh "${{ steps.ver.outputs.version }}" dist
+
+      - name: Verify Arch package metadata and installation
+        run: |
+          PKG_FILE="$(echo dist/susi-*.pkg.tar.*)"
+          pacman -Qip "$PKG_FILE"
+          pacman -Qlp "$PKG_FILE"
+          pacman -U --noconfirm "$PKG_FILE"
+          command -v susi
+          desktop-file-validate /usr/share/applications/org.susi.Player.desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arch
+          path: dist/*.pkg.tar.*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ubuntu-deb-tarball, fedora-rpm, arch-pkg]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and release notes
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          VERSION="${TAG#v}"
+          python3 - "$TAG" "$VERSION" > ../RELEASE_NOTES.md <<'PY'
+          import sys, textwrap
+          tag, version = sys.argv[1], sys.argv[2]
+          print(textwrap.dedent(f"""\
+          # Susi {tag}
+
+          Lightweight, dark-themed GTK4 desktop video player powered by `libmpv` and OpenGL (`GLArea`).
+
+          ## Downloads for Popular Linux Distributions
+
+          | Distribution Family | Package | Install Command |
+          |---|---|---|
+          | **Debian / Ubuntu / Linux Mint / Pop!_OS** | `susi_{version}_amd64.deb` | `sudo apt update && sudo apt install ./susi_{version}_amd64.deb` |
+          | **Fedora / RHEL / Rocky / AlmaLinux / openSUSE** | `susi-{version}-1.x86_64.rpm` | `sudo dnf install ./susi-{version}-1.x86_64.rpm` (or `sudo zypper install`) |
+          | **Arch Linux / Manjaro / EndeavourOS** | `susi-{version}-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./susi-{version}-1-x86_64.pkg.tar.zst` |
+          | **Universal Linux (Void, Gentoo, NixOS, etc.)** | `susi-{version}-linux-x86_64.tar.gz` | Extract and run `./install.sh` (or `sudo ./install.sh`) |
+
+          Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+
+          ## Highlights & Features
+
+          - **libmpv + GTK4 OpenGL Rendering**: Hardware-accelerated playback (`hwdec=auto-safe`), supporting both `libmpv.so.2` and `libmpv.so.1` and GTK `>= 4.6`.
+          - **Audio & Subtitles**: Audio track switcher (`A`), embedded + external subtitle support (`V`), drag-and-drop subtitle loading, and automatic same-folder subtitle matching.
+          - **Gestures & Auto-Hiding HUD**: Single-click video to Play/Pause, double-click left/right thirds to seek `-10s`/`+10s`, double-click center for Fullscreen, and automatic HUD/cursor fade after 2.5s of idle mouse.
+          - **Draggable Picture-in-Picture**: Compact PiP window (`I` / `Esc`) draggable from anywhere on the video surface.
+          - **Playback Speed & Resume Memory**: `0.25x`–`2x` speed controls (`[` / `]` / `Backspace`) and automatic last-position resume across sessions.
+          - **Playlists & Screenshots**: Automatic folder playlist (`N` / `P`), multi-file open/drop, loop toggle, and PNG screenshots (`S`, saved to `~/Pictures/Screenshots`).
+          """).rstrip())
+          PY
+          cat ../RELEASE_NOTES.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "Susi $TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" dist/* --title "Susi $TAG" --notes-file RELEASE_NOTES.md
+          fi
