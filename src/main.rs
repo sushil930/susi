@@ -1,30 +1,39 @@
+mod mpv;
 mod utils;
 
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gtk4::gdk::{Display, DragAction, FileList, Key};
+use gtk4::gdk::{Display, DragAction, FileList, Key, Toplevel};
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DropTarget,
-    EventControllerKey, FileDialog, FileFilter, HeaderBar, Image, Label, MediaFile, Orientation,
-    Overlay, Picture, PropagationPhase, Scale, Snapshot, Stack, ToggleButton, Align, gio,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
+    DropTarget, EventControllerKey, EventControllerMotion, EventSequenceState, FileDialog,
+    FileFilter, GLArea, GestureClick, GestureDrag, HeaderBar, Image, Label, MenuButton,
+    Orientation, Overlay, Popover, PropagationPhase, Scale, Separator, ToggleButton, gio,
 };
 
+use mpv::{MpvEvent, MpvPlayer, ensure_c_numeric_locale};
 use utils::{
-    build_playlist_from_paths, format_time, step_index, unique_screenshot_path,
+    ClickZone, PLAYBACK_SPEEDS, PositionStore, TrackInfo, TrackKind, build_playlist_from_paths,
+    classify_click_zone, cycle_track_id, find_matching_subtitles, format_speed, format_time,
+    format_track_label, should_resume_position, step_index, step_speed, unique_screenshot_path,
 };
 
 const APP_ID: &str = "org.fedora.RustPlayer";
-const SEEK_STEP_US: i64 = 10_000_000;
+const SEEK_STEP_SECS: f64 = 10.0;
 const DEFAULT_WIDTH: i32 = 980;
 const DEFAULT_HEIGHT: i32 = 580;
 const PIP_WIDTH: i32 = 420;
 const PIP_HEIGHT: i32 = 236;
+const CLICK_DEBOUNCE_MS: u64 = 250;
+const HUD_HIDE_DELAY_SECS: f64 = 2.5;
+const POSITION_SAVE_INTERVAL_SECS: u64 = 5;
+const PIP_DRAG_THRESHOLD_PX: f64 = 6.0;
 
 const APP_CSS: &str = r#"
 .video-stage {
@@ -36,7 +45,7 @@ const APP_CSS: &str = r#"
 }
 
 .control-dock {
-    background-color: rgba(20, 20, 26, 0.82);
+    background-color: rgba(20, 20, 26, 0.84);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 14px;
     padding: 8px 14px;
@@ -44,15 +53,17 @@ const APP_CSS: &str = r#"
 }
 
 .control-dock button,
-.control-dock togglebutton {
+.control-dock togglebutton,
+.control-dock menubutton > button {
     color: #f2f2f2;
     border-radius: 9999px;
-    min-width: 34px;
-    min-height: 34px;
+    min-width: 32px;
+    min-height: 32px;
 }
 
 .control-dock button:hover,
-.control-dock togglebutton:hover {
+.control-dock togglebutton:hover,
+.control-dock menubutton > button:hover {
     background-color: rgba(255, 255, 255, 0.14);
 }
 
@@ -65,6 +76,12 @@ const APP_CSS: &str = r#"
 
 .play-primary:hover {
     background-color: #4a95eb;
+}
+
+.speed-btn > button {
+    padding: 0 8px;
+    font-size: 12px;
+    font-feature-settings: "tnum";
 }
 
 .time-label {
@@ -82,31 +99,78 @@ const APP_CSS: &str = r#"
     padding: 6px 14px;
     font-size: 13px;
 }
+
+.track-menu-box {
+    padding: 6px;
+    min-width: 210px;
+}
 "#;
 
 type OpenFilesCallback = Rc<dyn Fn(&[gio::File])>;
 
 struct PlayerState {
+    mpv: Option<Rc<MpvPlayer>>,
+    render_failed: bool,
+    pending_files: Vec<gio::File>,
     playlist: Vec<PathBuf>,
     current_index: usize,
-    media_file: Option<MediaFile>,
+    current_path: Option<PathBuf>,
+    current_uri_or_path: Option<String>,
+    pending_subs: Vec<PathBuf>,
+    pending_seek: Option<f64>,
+    has_video: bool,
+    file_loaded: bool,
+    at_eof: bool,
+    last_duration: f64,
+    is_paused: bool,
     is_pip: bool,
     pip_restore_size: Option<(i32, i32)>,
+    pip_dragging: bool,
     updating_seek: bool,
+    current_speed: f64,
+    positions: PositionStore,
+    positions_path: PathBuf,
+    last_position_save: Instant,
+    hud_visible: bool,
+    hover_count: u32,
+    last_motion: Instant,
     osd_timeout: Option<glib::SourceId>,
+    click_timeout: Option<glib::SourceId>,
     sync_timeout: Option<glib::SourceId>,
 }
 
 impl PlayerState {
-    fn new() -> Self {
+    fn new(positions_path: PathBuf) -> Self {
+        let positions = PositionStore::load(&positions_path);
+        let now = Instant::now();
         Self {
+            mpv: None,
+            render_failed: false,
+            pending_files: Vec::new(),
             playlist: Vec::new(),
             current_index: 0,
-            media_file: None,
+            current_path: None,
+            current_uri_or_path: None,
+            pending_subs: Vec::new(),
+            pending_seek: None,
+            has_video: false,
+            file_loaded: false,
+            at_eof: false,
+            last_duration: 0.0,
+            is_paused: true,
             is_pip: false,
             pip_restore_size: None,
+            pip_dragging: false,
             updating_seek: false,
+            current_speed: 1.0,
+            positions,
+            positions_path,
+            last_position_save: now,
+            hud_visible: true,
+            hover_count: 0,
+            last_motion: now,
             osd_timeout: None,
+            click_timeout: None,
             sync_timeout: None,
         }
     }
@@ -117,17 +181,26 @@ struct PlayerUi {
     window: ApplicationWindow,
     header: HeaderBar,
     controls_box: GtkBox,
-    picture: Picture,
-    stage_stack: Stack,
+    empty_overlay: GtkBox,
+    gl_area: GLArea,
     play_btn: Button,
     loop_btn: ToggleButton,
     mute_btn: ToggleButton,
     pip_btn: ToggleButton,
     exit_pip_btn: Button,
+    audio_menu_btn: MenuButton,
+    sub_menu_btn: MenuButton,
+    speed_menu_btn: MenuButton,
     vol_scale: Scale,
     seek_scale: Scale,
     time_label: Label,
     osd_label: Label,
+}
+
+fn default_positions_path() -> PathBuf {
+    glib::user_data_dir()
+        .join("fedora-player")
+        .join("positions.tsv")
 }
 
 fn load_css() {
@@ -143,6 +216,8 @@ fn load_css() {
 }
 
 fn main() -> glib::ExitCode {
+    ensure_c_numeric_locale();
+
     let app = Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -150,7 +225,10 @@ fn main() -> glib::ExitCode {
 
     let open_handler: Rc<RefCell<Option<OpenFilesCallback>>> = Rc::new(RefCell::new(None));
 
-    app.connect_startup(|_| load_css());
+    app.connect_startup(|_| {
+        ensure_c_numeric_locale();
+        load_css();
+    });
 
     {
         let handler_ref = open_handler.clone();
@@ -180,14 +258,6 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
-fn is_current_media(state: &Rc<RefCell<PlayerState>>, media: &MediaFile) -> bool {
-    state
-        .borrow()
-        .media_file
-        .as_ref()
-        .is_some_and(|active| active == media)
-}
-
 fn set_seek_value(seek_scale: &Scale, state: &Rc<RefCell<PlayerState>>, value: f64) {
     state.borrow_mut().updating_seek = true;
     seek_scale.set_value(value);
@@ -202,34 +272,23 @@ fn update_play_icon(play_btn: &Button, is_playing: bool) {
     });
 }
 
-fn toggle_play_pause(play_btn: &Button, state: &Rc<RefCell<PlayerState>>) {
-    let media = state.borrow().media_file.clone();
-    if let Some(media) = media {
-        if media.is_playing() {
-            media.pause();
-            update_play_icon(play_btn, false);
-        } else {
-            media.play();
-            update_play_icon(play_btn, true);
+fn cancel_pending_click(state: &Rc<RefCell<PlayerState>>) {
+    if let Some(id) = state.borrow_mut().click_timeout.take() {
+        id.remove();
+    }
+}
+
+fn is_any_popover_open(ui: &PlayerUi) -> bool {
+    [&ui.audio_menu_btn, &ui.sub_menu_btn, &ui.speed_menu_btn]
+        .iter()
+        .any(|btn| btn.popover().is_some_and(|p| p.is_visible()))
+}
+
+fn popdown_all_menus(ui: &PlayerUi) {
+    for btn in [&ui.audio_menu_btn, &ui.sub_menu_btn, &ui.speed_menu_btn] {
+        if let Some(popover) = btn.popover() {
+            popover.popdown();
         }
-    }
-}
-
-fn seek_relative(state: &Rc<RefCell<PlayerState>>, delta_us: i64) {
-    if let Some(media) = state.borrow().media_file.clone() {
-        let raw_target = (media.timestamp() + delta_us).max(0);
-        let dur = media.duration();
-        let target = if dur > 0 { raw_target.min(dur) } else { raw_target };
-        media.seek(target);
-    }
-}
-
-fn toggle_fullscreen(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
-    if ui.window.is_fullscreen() {
-        ui.window.unfullscreen();
-    } else {
-        toggle_pip(ui, state, false);
-        ui.window.fullscreen();
     }
 }
 
@@ -254,9 +313,99 @@ fn show_osd(label: &Label, state: &Rc<RefCell<PlayerState>>, text: &str) {
     state.borrow_mut().osd_timeout = Some(source_id);
 }
 
-fn load_video(file: &gio::File, ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
-    if let Some(name) = file
-        .path()
+fn set_hud_visible(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, visible: bool) {
+    let (is_pip, already_visible) = {
+        let st = state.borrow();
+        (st.is_pip, st.hud_visible)
+    };
+
+    if is_pip {
+        state.borrow_mut().hud_visible = visible;
+        ui.exit_pip_btn.set_visible(visible);
+        ui.controls_box.set_visible(false);
+        ui.gl_area.set_cursor_from_name(None);
+        return;
+    }
+
+    if already_visible == visible {
+        return;
+    }
+    state.borrow_mut().hud_visible = visible;
+
+    ui.controls_box.set_visible(visible);
+    ui.gl_area
+        .set_cursor_from_name(if visible { None } else { Some("none") });
+}
+
+fn reveal_hud(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    state.borrow_mut().last_motion = Instant::now();
+    set_hud_visible(ui, state, true);
+}
+
+fn save_current_position(state: &Rc<RefCell<PlayerState>>, force_eof: bool) {
+    let (path, file_loaded, at_eof, last_duration, mpv) = {
+        let st = state.borrow();
+        (
+            st.current_path.clone(),
+            st.file_loaded,
+            st.at_eof,
+            st.last_duration,
+            st.mpv.clone(),
+        )
+    };
+    let Some(path) = path else {
+        return;
+    };
+    if force_eof {
+        let dur = last_duration.max(1.0);
+        let mut st = state.borrow_mut();
+        st.positions.record(&path, dur, dur);
+        st.last_position_save = Instant::now();
+        let _ = st.positions.save(&st.positions_path);
+        return;
+    }
+    if !file_loaded || at_eof {
+        return;
+    }
+    let Some(mpv) = mpv else {
+        return;
+    };
+    let (pos, dur) = (mpv.position(), mpv.duration());
+    let mut st = state.borrow_mut();
+    st.positions.record(&path, pos, dur);
+    st.last_position_save = Instant::now();
+    let _ = st.positions.save(&st.positions_path);
+}
+
+fn apply_audio_volume_and_speed(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let (mpv, speed) = {
+        let st = state.borrow();
+        (st.mpv.clone(), st.current_speed)
+    };
+    if let Some(mpv) = mpv {
+        mpv.set_loop_file(ui.loop_btn.is_active());
+        mpv.set_volume(ui.vol_scale.value());
+        mpv.set_muted(ui.mute_btn.is_active());
+        mpv.set_speed(speed);
+    }
+}
+
+fn load_video_with_seek(
+    file: &gio::File,
+    ui: &PlayerUi,
+    state: &Rc<RefCell<PlayerState>>,
+    initial_seek: Option<f64>,
+) {
+    save_current_position(state, false);
+
+    let local_path = file.path();
+    let uri_or_path = local_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file.uri().to_string());
+
+    if let Some(name) = local_path
+        .as_ref()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .or_else(|| file.basename().map(|b| b.to_string_lossy().into_owned()))
     {
@@ -264,103 +413,86 @@ fn load_video(file: &gio::File, ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>)
             .set_title(Some(&format!("{name} — Fedora Rust Player")));
     }
 
-    if let Some(old) = state.borrow_mut().media_file.take() {
-        old.pause();
-        old.clear();
-    }
+    let pending_subs = local_path
+        .as_deref()
+        .map(find_matching_subtitles)
+        .unwrap_or_default();
 
     set_seek_value(&ui.seek_scale, state, 0.0);
     ui.time_label.set_text("00:00 / 00:00");
 
-    let media = MediaFile::for_file(file);
-    media.set_loop(ui.loop_btn.is_active());
-    media.set_volume(ui.vol_scale.value());
-    media.set_muted(ui.mute_btn.is_active());
+    let mpv = {
+        let mut st = state.borrow_mut();
+        st.current_path = local_path;
+        st.current_uri_or_path = Some(uri_or_path.clone());
+        st.pending_subs = pending_subs;
+        st.pending_seek = initial_seek;
+        st.file_loaded = false;
+        st.at_eof = false;
+        st.last_duration = 0.0;
+        st.mpv.clone()
+    };
+    let load_result = match mpv.as_ref() {
+        Some(mpv) => {
+            mpv.reset_tracks_to_auto();
+            mpv.load_file(&uri_or_path)
+        }
+        None => Err("Playback engine unavailable".into()),
+    };
 
-    state.borrow_mut().media_file = Some(media.clone());
-
-    // Keep play/pause button synchronized with actual playback state
-    {
-        let st = state.clone();
-        let play_btn = ui.play_btn.clone();
-        media.connect_playing_notify(move |m| {
-            if is_current_media(&st, m) {
-                update_play_icon(&play_btn, m.is_playing());
-            }
-        });
+    if let Err(err) = load_result {
+        {
+            let mut st = state.borrow_mut();
+            st.has_video = false;
+            st.is_paused = true;
+            st.pending_subs.clear();
+            st.pending_seek = None;
+        }
+        show_osd(&ui.osd_label, state, &format!("Load error: {err}"));
+        update_play_icon(&ui.play_btn, false);
+        return;
     }
 
-    // Update duration immediately when metadata becomes available
     {
-        let st = state.clone();
-        let time_label = ui.time_label.clone();
-        media.connect_duration_notify(move |m| {
-            if is_current_media(&st, m) {
-                let dur = m.duration();
-                if dur > 0 {
-                    time_label.set_text(&format!(
-                        "{} / {}",
-                        format_time(m.timestamp()),
-                        format_time(dur)
-                    ));
-                }
-            }
-        });
+        let mut st = state.borrow_mut();
+        st.has_video = true;
+        st.is_paused = false;
     }
 
-    // Auto-advance playlist or reset play icon on end-of-stream
-    {
-        let st = state.clone();
-        let ui_clone = ui.clone();
-        media.connect_ended_notify(move |m| {
-            if !is_current_media(&st, m) || !m.is_ended() || m.is_loop() {
-                return;
-            }
-            let next_path = {
-                let mut guard = st.borrow_mut();
-                if guard.current_index + 1 < guard.playlist.len() {
-                    guard.current_index += 1;
-                    Some(guard.playlist[guard.current_index].clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(path) = next_path {
-                let ui_idle = ui_clone.clone();
-                let st_idle = st.clone();
-                glib::idle_add_local_once(move || {
-                    let next_file = gio::File::for_path(path);
-                    load_video(&next_file, &ui_idle, &st_idle);
-                });
-            } else {
-                update_play_icon(&ui_clone.play_btn, false);
-            }
-        });
+    apply_audio_volume_and_speed(ui, state);
+    if let Some(mpv) = mpv {
+        mpv.set_paused(false);
     }
 
-    // Surface playback errors to the user via OSD
-    {
-        let st = state.clone();
-        let ui_clone = ui.clone();
-        media.connect_error_notify(move |m| {
-            if !is_current_media(&st, m) {
-                return;
-            }
-            if let Some(err) = m.error() {
-                update_play_icon(&ui_clone.play_btn, false);
-                show_osd(&ui_clone.osd_label, &st, &format!("Playback error: {err}"));
-            }
-        });
-    }
-
-    ui.picture.set_paintable(Some(&media));
-    ui.stage_stack.set_visible_child_name("video");
+    ui.empty_overlay.set_visible(false);
+    ui.audio_menu_btn.set_sensitive(true);
+    ui.sub_menu_btn.set_sensitive(true);
     update_play_icon(&ui.play_btn, true);
-    media.play();
+    reveal_hud(ui, state);
+    ui.gl_area.queue_render();
+}
+
+fn load_video(file: &gio::File, ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    load_video_with_seek(file, ui, state, None);
 }
 
 fn open_files(files: &[gio::File], ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     if files.is_empty() {
+        return;
+    }
+
+    // libmpv's render context must exist before loadfile starts vo=libmpv.
+    let should_defer = {
+        let st = state.borrow();
+        !st.render_failed
+            && st
+                .mpv
+                .as_ref()
+                .is_some_and(|m| !m.has_render_context())
+    };
+    if should_defer {
+        state.borrow_mut().pending_files = files.to_vec();
+        ui.window.present();
         return;
     }
 
@@ -386,65 +518,420 @@ fn open_files(files: &[gio::File], ui: &PlayerUi, state: &Rc<RefCell<PlayerState
     ui.window.present();
 }
 
-fn take_screenshot(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
-    let media = match state.borrow().media_file.clone() {
-        Some(m) => m,
-        None => return,
+fn reload_current_video(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, seek_to: Option<f64>) {
+    let target_file = {
+        let st = state.borrow();
+        if let Some(ref path) = st.current_path {
+            Some(gio::File::for_path(path))
+        } else {
+            st.current_uri_or_path
+                .as_deref()
+                .map(gio::File::for_uri)
+        }
     };
+    if let Some(file) = target_file {
+        load_video_with_seek(&file, ui, state, seek_to);
+    }
+}
 
-    let width = media.intrinsic_width() as f64;
-    let height = media.intrinsic_height() as f64;
-    if width <= 0.0 || height <= 0.0 {
-        show_osd(&ui.osd_label, state, "No video frame available");
+fn toggle_play_pause(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let (has_video, at_eof) = {
+        let st = state.borrow();
+        (st.has_video, st.at_eof)
+    };
+    if !has_video {
+        return;
+    }
+    if at_eof {
+        reload_current_video(ui, state, None);
         return;
     }
 
-    let Some(renderer) = ui.window.native().and_then(|n| n.renderer()) else {
-        show_osd(&ui.osd_label, state, "Screenshot failed");
+    let Some(mpv) = state.borrow().mpv.clone() else {
         return;
     };
+    let next_paused = !mpv.is_paused();
+    mpv.set_paused(next_paused);
+    state.borrow_mut().is_paused = next_paused;
+    update_play_icon(&ui.play_btn, !next_paused);
+    if next_paused {
+        save_current_position(state, false);
+        reveal_hud(ui, state);
+    } else {
+        state.borrow_mut().last_motion = Instant::now();
+    }
+}
 
-    let snapshot = Snapshot::new();
-    media.snapshot(&snapshot, width, height);
-    let Some(node) = snapshot.to_node() else {
-        show_osd(&ui.osd_label, state, "Screenshot failed");
-        return;
+fn seek_relative(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, delta_secs: f64, show_badge: bool) {
+    let (has_video, at_eof, last_dur) = {
+        let st = state.borrow();
+        (st.has_video, st.at_eof, st.last_duration)
     };
+    if !has_video {
+        return;
+    }
 
-    let texture = renderer.render_texture(&node, None);
-    let bytes = texture.save_to_png_bytes();
+    if at_eof {
+        if delta_secs < 0.0 && last_dur > 0.0 {
+            let target = (last_dur + delta_secs).max(0.0);
+            reload_current_video(ui, state, Some(target));
+        }
+    } else if let Some(mpv) = state.borrow().mpv.clone() {
+        mpv.seek_relative(delta_secs);
+    }
 
-    let mut dir = glib::user_special_dir(glib::UserDirectory::Pictures)
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.push("Screenshots");
+    if show_badge {
+        let text = if delta_secs < 0.0 {
+            format!("{delta_secs:.0}s")
+        } else {
+            format!("+{delta_secs:.0}s")
+        };
+        show_osd(&ui.osd_label, state, &text);
+    }
+    ui.gl_area.queue_render();
+}
 
-    let osd_weak = ui.osd_label.downgrade();
-    let state_weak = Rc::downgrade(state);
+fn set_speed(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, speed: f64) {
+    let clamped = speed.clamp(0.25, 2.0);
+    let mpv = {
+        let mut st = state.borrow_mut();
+        st.current_speed = clamped;
+        st.mpv.clone()
+    };
+    if let Some(mpv) = mpv {
+        mpv.set_speed(clamped);
+    }
+    let label = format_speed(clamped);
+    ui.speed_menu_btn.set_label(&label);
+    show_osd(&ui.osd_label, state, &format!("Speed: {label}"));
+}
 
-    glib::MainContext::default().spawn_local(async move {
-        let write_result = gio::spawn_blocking(move || -> std::io::Result<String> {
-            fs::create_dir_all(&dir)?;
-            let out_path = unique_screenshot_path(&dir);
-            fs::write(&out_path, bytes.as_ref())?;
-            let filename = out_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| String::from("screenshot.png"));
-            Ok(filename)
+fn cycle_audio_track(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let mpv = state.borrow().mpv.clone();
+    let tracks: Vec<TrackInfo> = mpv
+        .as_ref()
+        .map(|m| {
+            m.tracks()
+                .into_iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .collect()
         })
-        .await;
+        .unwrap_or_default();
 
-        if let (Some(osd), Some(st)) = (osd_weak.upgrade(), state_weak.upgrade()) {
-            match write_result {
-                Ok(Ok(filename)) => {
-                    show_osd(&osd, &st, &format!("Saved screenshot: {filename}"));
+    let ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+    let current = tracks.iter().find(|t| t.selected).map(|t| t.id);
+    let Some(next_id) = cycle_track_id(&ids, current, false) else {
+        show_osd(&ui.osd_label, state, "No audio tracks");
+        return;
+    };
+    if let Some(mpv) = mpv {
+        mpv.set_audio_track(next_id);
+    }
+    let label = tracks
+        .iter()
+        .find(|t| t.id == next_id)
+        .map(format_track_label)
+        .unwrap_or_else(|| format!("Track {next_id}"));
+    show_osd(&ui.osd_label, state, &format!("Audio: {label}"));
+}
+
+fn cycle_subtitle_track(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let mpv = state.borrow().mpv.clone();
+    let tracks: Vec<TrackInfo> = mpv
+        .as_ref()
+        .map(|m| {
+            m.tracks()
+                .into_iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if tracks.is_empty() {
+        show_osd(&ui.osd_label, state, "No subtitle tracks");
+        return;
+    }
+    let ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+    let current = tracks.iter().find(|t| t.selected).map(|t| t.id);
+    let next_id = cycle_track_id(&ids, current, true);
+    if let Some(mpv) = mpv {
+        mpv.set_subtitle_track(next_id);
+    }
+    let msg = match next_id {
+        None => "Subtitles: Off".to_string(),
+        Some(id) => {
+            let label = tracks
+                .iter()
+                .find(|t| t.id == id)
+                .map(format_track_label)
+                .unwrap_or_else(|| format!("Track {id}"));
+            format!("Subtitles: {label}")
+        }
+    };
+    show_osd(&ui.osd_label, state, &msg);
+}
+
+fn attach_popover_motion_reset(popover: &Popover, state: &Rc<RefCell<PlayerState>>) {
+    let st_close = state.clone();
+    popover.connect_closed(move |_| {
+        st_close.borrow_mut().last_motion = Instant::now();
+    });
+}
+
+fn build_audio_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popover {
+    let container = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["track-menu-box"])
+        .build();
+
+    let popover = Popover::builder().child(&container).build();
+    attach_popover_motion_reset(&popover, state);
+
+    let mpv = state.borrow().mpv.clone();
+    let tracks: Vec<TrackInfo> = mpv
+        .as_ref()
+        .map(|m| {
+            m.tracks()
+                .into_iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if tracks.is_empty() {
+        container.append(&Label::new(Some("No audio tracks")));
+        return popover;
+    }
+
+    let mut group_head: Option<CheckButton> = None;
+    for track in tracks {
+        let label = format_track_label(&track);
+        let btn = CheckButton::with_label(&label);
+        if let Some(ref head) = group_head {
+            btn.set_group(Some(head));
+        } else {
+            group_head = Some(btn.clone());
+        }
+        btn.set_active(track.selected);
+
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let pop_c = popover.clone();
+        let track_id = track.id;
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if let Some(mpv) = st.borrow().mpv.clone() {
+                    mpv.set_audio_track(track_id);
                 }
-                _ => {
-                    show_osd(&osd, &st, "Screenshot failed");
+                show_osd(&ui_c.osd_label, &st, &format!("Audio: {label}"));
+                pop_c.popdown();
+            }
+        });
+        container.append(&btn);
+    }
+
+    popover
+}
+
+fn open_subtitle_dialog(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let filter = FileFilter::new();
+    filter.set_name(Some("Subtitle Files"));
+    for ext in utils::SUBTITLE_EXTS {
+        filter.add_pattern(&format!("*.{ext}"));
+        filter.add_pattern(&format!("*.{}", ext.to_ascii_uppercase()));
+    }
+    let filters = gio::ListStore::new::<FileFilter>();
+    filters.append(&filter);
+
+    let dialog = FileDialog::builder()
+        .title("Select a Subtitle File")
+        .filters(&filters)
+        .build();
+
+    let ui_c = ui.clone();
+    let st_c = state.clone();
+    dialog.open(Some(&ui.window), gio::Cancellable::NONE, move |res| {
+        if let Ok(file) = res {
+            if let Some(path) = file.path() {
+                let path_str = path.to_string_lossy().into_owned();
+                let mpv = st_c.borrow().mpv.clone();
+                let added = mpv
+                    .as_ref()
+                    .map(|m| m.add_subtitle(&path_str, true))
+                    .unwrap_or_else(|| Err("Playback engine unavailable".into()));
+                match added {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "subtitle".into());
+                        show_osd(&ui_c.osd_label, &st_c, &format!("Loaded subtitle: {name}"));
+                    }
+                    Err(err) => {
+                        show_osd(&ui_c.osd_label, &st_c, &format!("Subtitle error: {err}"));
+                    }
                 }
             }
         }
     });
+}
+
+fn build_subtitle_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popover {
+    let container = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["track-menu-box"])
+        .build();
+
+    let popover = Popover::builder().child(&container).build();
+    attach_popover_motion_reset(&popover, state);
+
+    let mpv = state.borrow().mpv.clone();
+    let tracks: Vec<TrackInfo> = mpv
+        .as_ref()
+        .map(|m| {
+            m.tracks()
+                .into_iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let any_selected = tracks.iter().any(|t| t.selected);
+
+    let off_btn = CheckButton::with_label("Off");
+    off_btn.set_active(!any_selected);
+    {
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let pop_c = popover.clone();
+        off_btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if let Some(mpv) = st.borrow().mpv.clone() {
+                    mpv.set_subtitle_track(None);
+                }
+                show_osd(&ui_c.osd_label, &st, "Subtitles: Off");
+                pop_c.popdown();
+            }
+        });
+    }
+    container.append(&off_btn);
+
+    for track in tracks {
+        let label = format_track_label(&track);
+        let btn = CheckButton::with_label(&label);
+        btn.set_group(Some(&off_btn));
+        btn.set_active(track.selected);
+
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let pop_c = popover.clone();
+        let track_id = track.id;
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if let Some(mpv) = st.borrow().mpv.clone() {
+                    mpv.set_subtitle_track(Some(track_id));
+                }
+                show_osd(&ui_c.osd_label, &st, &format!("Subtitles: {label}"));
+                pop_c.popdown();
+            }
+        });
+        container.append(&btn);
+    }
+
+    container.append(&Separator::new(Orientation::Horizontal));
+
+    let load_btn = Button::builder()
+        .label("Load Subtitle File…")
+        .css_classes(["flat"])
+        .build();
+    {
+        let ui_c = ui.clone();
+        let st_c = state.clone();
+        let pop_c = popover.clone();
+        load_btn.connect_clicked(move |_| {
+            pop_c.popdown();
+            open_subtitle_dialog(&ui_c, &st_c);
+        });
+    }
+    container.append(&load_btn);
+
+    popover
+}
+
+fn build_speed_popover(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) -> Popover {
+    let container = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["track-menu-box"])
+        .build();
+
+    let popover = Popover::builder().child(&container).build();
+    attach_popover_motion_reset(&popover, state);
+
+    let current_speed = state.borrow().current_speed;
+    let mut group_head: Option<CheckButton> = None;
+
+    for &speed in PLAYBACK_SPEEDS {
+        let label = format_speed(speed);
+        let btn = CheckButton::with_label(&label);
+        if let Some(ref head) = group_head {
+            btn.set_group(Some(head));
+        } else {
+            group_head = Some(btn.clone());
+        }
+        btn.set_active((current_speed - speed).abs() < 0.01);
+
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let pop_c = popover.clone();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                set_speed(&ui_c, &st, speed);
+                pop_c.popdown();
+            }
+        });
+        container.append(&btn);
+    }
+
+    popover
+}
+
+fn take_screenshot(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    {
+        let st = state.borrow();
+        if !st.has_video || st.at_eof {
+            return;
+        }
+    }
+
+    let mut dir = glib::user_special_dir(glib::UserDirectory::Pictures)
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.push("Screenshots");
+    if fs::create_dir_all(&dir).is_err() {
+        show_osd(&ui.osd_label, state, "Screenshot failed");
+        return;
+    }
+
+    let out_path = unique_screenshot_path(&dir);
+    let out_str = out_path.to_string_lossy().into_owned();
+    let mpv = state.borrow().mpv.clone();
+    let result = mpv
+        .as_ref()
+        .map(|m| m.screenshot_to_file(&out_str))
+        .unwrap_or_else(|| Err("Playback engine unavailable".into()));
+
+    match result {
+        Ok(()) => {
+            let filename = out_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "screenshot.png".into());
+            show_osd(&ui.osd_label, state, &format!("Saved screenshot: {filename}"));
+        }
+        Err(_) => show_osd(&ui.osd_label, state, "Screenshot failed"),
+    }
 }
 
 fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
@@ -453,15 +940,12 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
     }
 
     if enable {
+        popdown_all_menus(ui);
         let is_maximized = ui.window.is_maximized();
         let is_fullscreen = ui.window.is_fullscreen();
         let prev_size = if !is_maximized && !is_fullscreen {
             let (w, h) = (ui.window.width(), ui.window.height());
-            if w > 0 && h > 0 {
-                Some((w, h))
-            } else {
-                None
-            }
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
         } else {
             None
         };
@@ -469,6 +953,10 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
         {
             let mut st = state.borrow_mut();
             st.is_pip = true;
+            st.pip_dragging = false;
+            st.hud_visible = true;
+            st.hover_count = 0;
+            st.last_motion = Instant::now();
             if prev_size.is_some() {
                 st.pip_restore_size = prev_size;
             }
@@ -477,6 +965,7 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
         ui.header.set_visible(false);
         ui.controls_box.set_visible(false);
         ui.exit_pip_btn.set_visible(true);
+        ui.gl_area.set_cursor_from_name(None);
         if !ui.pip_btn.is_active() {
             ui.pip_btn.set_active(true);
         }
@@ -492,19 +981,34 @@ fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
         let restore_size = {
             let mut st = state.borrow_mut();
             st.is_pip = false;
+            st.pip_dragging = false;
+            st.hud_visible = true;
+            st.hover_count = 0;
+            st.last_motion = Instant::now();
             st.pip_restore_size
                 .take()
                 .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
         };
 
-        ui.header.set_visible(true);
+        ui.header.set_visible(!ui.window.is_fullscreen());
         ui.controls_box.set_visible(true);
         ui.exit_pip_btn.set_visible(false);
+        ui.gl_area.set_cursor_from_name(None);
         if ui.pip_btn.is_active() {
             ui.pip_btn.set_active(false);
         }
         ui.window.set_default_size(restore_size.0, restore_size.1);
     }
+}
+
+fn toggle_fullscreen(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    if ui.window.is_fullscreen() {
+        ui.window.unfullscreen();
+    } else {
+        toggle_pip(ui, state, false);
+        ui.window.fullscreen();
+    }
+    reveal_hud(ui, state);
 }
 
 fn step_playlist(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, delta: isize) {
@@ -520,41 +1024,178 @@ fn step_playlist(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, delta: isize) 
     load_video(&file, ui, state);
 }
 
+fn handle_file_loaded(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let (mpv, pending_subs, resume_target, duration) = {
+        let mut st = state.borrow_mut();
+        let mpv = st.mpv.clone();
+        let active_path = mpv.as_deref().and_then(MpvPlayer::current_path);
+        if st.current_uri_or_path.is_some()
+            && active_path.is_some()
+            && active_path != st.current_uri_or_path
+        {
+            return;
+        }
+
+        let subs = std::mem::take(&mut st.pending_subs);
+        let explicit_seek = st.pending_seek.take();
+        let dur = mpv.as_deref().map(MpvPlayer::duration).unwrap_or(0.0);
+        st.file_loaded = true;
+        st.at_eof = false;
+        st.last_duration = dur;
+
+        let target = explicit_seek.or_else(|| {
+            st.current_path
+                .as_deref()
+                .and_then(|p| st.positions.get(p))
+                .filter(|&pos| should_resume_position(pos, dur))
+        });
+        (mpv, subs, target, dur)
+    };
+
+    if let Some(mpv) = mpv {
+        for sub_path in pending_subs {
+            let sub_str = sub_path.to_string_lossy().into_owned();
+            let _ = mpv.add_subtitle(&sub_str, false);
+        }
+        if let Some(pos) = resume_target {
+            mpv.seek_absolute(pos);
+            let label = format_time((pos * 1_000_000.0) as i64);
+            show_osd(&ui.osd_label, state, &format!("Resumed at {label}"));
+        }
+    }
+
+    if duration > 0.0 {
+        ui.time_label.set_text(&format!(
+            "00:00 / {}",
+            format_time((duration * 1_000_000.0) as i64)
+        ));
+    }
+}
+
+fn handle_mpv_events(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    let mpv = state.borrow().mpv.clone();
+    let mut events = Vec::new();
+    if let Some(mpv) = mpv {
+        while let Some(ev) = mpv.poll_event() {
+            events.push(ev);
+        }
+    }
+
+    for ev in events {
+        match ev {
+            MpvEvent::FileLoaded => {
+                handle_file_loaded(ui, state);
+            }
+            MpvEvent::EndOfFile => {
+                save_current_position(state, true);
+                let next_path = {
+                    let mut st = state.borrow_mut();
+                    if st.current_index + 1 < st.playlist.len() {
+                        st.current_index += 1;
+                        Some(st.playlist[st.current_index].clone())
+                    } else {
+                        st.is_paused = true;
+                        st.file_loaded = false;
+                        st.at_eof = true;
+                        None
+                    }
+                };
+                if let Some(path) = next_path {
+                    let file = gio::File::for_path(path);
+                    load_video(&file, ui, state);
+                } else {
+                    update_play_icon(&ui.play_btn, false);
+                    let dur = state.borrow().last_duration;
+                    if dur > 0.0 {
+                        set_seek_value(&ui.seek_scale, state, 1000.0);
+                        let dur_text = format_time((dur * 1_000_000.0) as i64);
+                        ui.time_label.set_text(&format!("{dur_text} / {dur_text}"));
+                    }
+                    reveal_hud(ui, state);
+                }
+            }
+            MpvEvent::Error(err) => {
+                {
+                    let mut st = state.borrow_mut();
+                    st.is_paused = true;
+                    st.file_loaded = false;
+                }
+                update_play_icon(&ui.play_btn, false);
+                reveal_hud(ui, state);
+                show_osd(&ui.osd_label, state, &format!("Playback error: {err}"));
+            }
+            MpvEvent::Shutdown => {}
+        }
+    }
+}
+
+fn register_hover_tracking(widget: &impl IsA<gtk4::Widget>, state: &Rc<RefCell<PlayerState>>) {
+    let motion = EventControllerMotion::new();
+    let st_enter = state.clone();
+    motion.connect_enter(move |_, _, _| {
+        st_enter.borrow_mut().hover_count += 1;
+    });
+    let st_leave = state.clone();
+    motion.connect_leave(move |_| {
+        let mut st = st_leave.borrow_mut();
+        st.hover_count = st.hover_count.saturating_sub(1);
+        st.last_motion = Instant::now();
+    });
+    widget.add_controller(motion);
+}
+
 fn build_ui(
     app: &Application,
     initial_files: &[gio::File],
     open_handler: &Rc<RefCell<Option<OpenFilesCallback>>>,
 ) {
-    let state = Rc::new(RefCell::new(PlayerState::new()));
+    let state = Rc::new(RefCell::new(PlayerState::new(default_positions_path())));
 
-    // Empty state placeholder
+    let init_err = match MpvPlayer::new() {
+        Ok(player) => {
+            state.borrow_mut().mpv = Some(Rc::new(player));
+            None
+        }
+        Err(err) => Some(err),
+    };
+
+    // Empty state placeholder overlaid above GLArea until a video is opened
     let empty_icon = Image::builder()
         .icon_name("video-x-generic-symbolic")
         .pixel_size(72)
         .build();
-    let empty_title = Label::new(Some("Drop a video here or click Open"));
-    let empty_box = GtkBox::builder()
+    let empty_text = match &init_err {
+        Some(err) => format!("Unable to start playback engine: {err}"),
+        None => "Drop a video here or click Open".to_string(),
+    };
+    let empty_title = Label::new(Some(&empty_text));
+    let empty_inner = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(12)
         .halign(Align::Center)
         .valign(Align::Center)
         .css_classes(["empty-state"])
         .build();
-    empty_box.append(&empty_icon);
-    empty_box.append(&empty_title);
+    empty_inner.append(&empty_icon);
+    empty_inner.append(&empty_title);
 
-    // Video surface
-    let picture = Picture::builder()
-        .can_shrink(true)
+    let empty_overlay = GtkBox::builder()
+        .orientation(Orientation::Vertical)
         .hexpand(true)
         .vexpand(true)
+        .halign(Align::Fill)
+        .valign(Align::Fill)
+        .css_classes(["video-stage"])
         .build();
+    empty_inner.set_vexpand(true);
+    empty_overlay.append(&empty_inner);
 
-    let stage_stack = Stack::new();
-    stage_stack.add_css_class("video-stage");
-    stage_stack.add_named(&empty_box, Some("empty"));
-    stage_stack.add_named(&picture, Some("video"));
-    stage_stack.set_visible_child_name("empty");
+    // Always-mounted OpenGL video surface driven by libmpv
+    let gl_area = GLArea::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .auto_render(false)
+        .build();
 
     // Floating OSD notification badge
     let osd_label = Label::builder()
@@ -613,12 +1254,12 @@ fn build_ui(
         .build();
     let back_btn = Button::builder()
         .icon_name("media-seek-backward-symbolic")
-        .tooltip_text("Back 10s (Left)")
+        .tooltip_text("Back 10s (Left / Double-click Left)")
         .css_classes(["flat"])
         .build();
     let play_btn = Button::builder()
         .icon_name("media-playback-start-symbolic")
-        .tooltip_text("Play / Pause (Space)")
+        .tooltip_text("Play / Pause (Space / Click Video)")
         .css_classes(["play-primary"])
         .build();
     let stop_btn = Button::builder()
@@ -628,13 +1269,31 @@ fn build_ui(
         .build();
     let fwd_btn = Button::builder()
         .icon_name("media-seek-forward-symbolic")
-        .tooltip_text("Forward 10s (Right)")
+        .tooltip_text("Forward 10s (Right / Double-click Right)")
         .css_classes(["flat"])
         .build();
     let next_btn = Button::builder()
         .icon_name("media-skip-forward-symbolic")
         .tooltip_text("Next Video (N)")
         .css_classes(["flat"])
+        .build();
+
+    let audio_menu_btn = MenuButton::builder()
+        .icon_name("audio-x-generic-symbolic")
+        .tooltip_text("Audio Track (A)")
+        .sensitive(false)
+        .css_classes(["flat"])
+        .build();
+    let sub_menu_btn = MenuButton::builder()
+        .icon_name("media-view-subtitles-symbolic")
+        .tooltip_text("Subtitles (V)")
+        .sensitive(false)
+        .css_classes(["flat"])
+        .build();
+    let speed_menu_btn = MenuButton::builder()
+        .label("1x")
+        .tooltip_text("Playback Speed ([ / ])")
+        .css_classes(["flat", "speed-btn"])
         .build();
 
     let mute_btn = ToggleButton::builder()
@@ -651,7 +1310,7 @@ fn build_ui(
     let vol_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.05);
     vol_scale.set_value(0.8);
     vol_scale.set_draw_value(false);
-    vol_scale.set_size_request(95, -1);
+    vol_scale.set_size_request(90, -1);
 
     let time_label = Label::builder()
         .label("00:00 / 00:00")
@@ -671,6 +1330,9 @@ fn build_ui(
     btn_row.append(&next_btn);
     btn_row.append(&time_label);
     btn_row.append(&spacer);
+    btn_row.append(&audio_menu_btn);
+    btn_row.append(&sub_menu_btn);
+    btn_row.append(&speed_menu_btn);
     btn_row.append(&mute_btn);
     btn_row.append(&vol_scale);
     btn_row.append(&full_btn);
@@ -689,7 +1351,8 @@ fn build_ui(
     controls_box.append(&btn_row);
 
     let overlay = Overlay::new();
-    overlay.set_child(Some(&stage_stack));
+    overlay.set_child(Some(&gl_area));
+    overlay.add_overlay(&empty_overlay);
     overlay.add_overlay(&controls_box);
     overlay.add_overlay(&osd_label);
     overlay.add_overlay(&exit_pip_btn);
@@ -707,18 +1370,253 @@ fn build_ui(
         window: window.clone(),
         header: header.clone(),
         controls_box: controls_box.clone(),
-        picture: picture.clone(),
-        stage_stack: stage_stack.clone(),
+        empty_overlay: empty_overlay.clone(),
+        gl_area: gl_area.clone(),
         play_btn: play_btn.clone(),
         loop_btn: loop_btn.clone(),
         mute_btn: mute_btn.clone(),
         pip_btn: pip_btn.clone(),
         exit_pip_btn: exit_pip_btn.clone(),
+        audio_menu_btn: audio_menu_btn.clone(),
+        sub_menu_btn: sub_menu_btn.clone(),
+        speed_menu_btn: speed_menu_btn.clone(),
         vol_scale: vol_scale.clone(),
         seek_scale: seek_scale.clone(),
         time_label: time_label.clone(),
         osd_label: osd_label.clone(),
     };
+
+    // GLArea lifecycle for libmpv OpenGL rendering; flush queued initial files once ready
+    {
+        let st_realize = state.clone();
+        let ui_realize = ui.clone();
+        gl_area.connect_realize(move |area| {
+            area.make_current();
+            if area.error().is_some() {
+                st_realize.borrow_mut().render_failed = true;
+                show_osd(&ui_realize.osd_label, &st_realize, "OpenGL init failed");
+            } else {
+                let area_weak = glib::SendWeakRef::from(area.downgrade());
+                let mpv = st_realize.borrow().mpv.clone();
+                let init_res = mpv.map(|mpv| {
+                    mpv.init_render_context(move || {
+                        let weak = area_weak.clone();
+                        glib::MainContext::default().invoke(move || {
+                            if let Some(a) = weak.upgrade() {
+                                a.queue_render();
+                            }
+                        });
+                    })
+                });
+                if let Some(Err(err)) = init_res {
+                    st_realize.borrow_mut().render_failed = true;
+                    show_osd(
+                        &ui_realize.osd_label,
+                        &st_realize,
+                        &format!("Video render error: {err}"),
+                    );
+                }
+                area.queue_render();
+            }
+
+            let pending = std::mem::take(&mut st_realize.borrow_mut().pending_files);
+            if !pending.is_empty() {
+                open_files(&pending, &ui_realize, &st_realize);
+            }
+        });
+    }
+    {
+        let st_render = state.clone();
+        gl_area.connect_render(move |area, _ctx| {
+            let scale = area.scale_factor().max(1);
+            let w = area.width() * scale;
+            let h = area.height() * scale;
+            let mpv = st_render.borrow().mpv.clone();
+            if let Some(mpv) = mpv {
+                mpv.render(w, h);
+            }
+            Propagation::Stop
+        });
+    }
+    {
+        let st_unrealize = state.clone();
+        gl_area.connect_unrealize(move |area| {
+            area.make_current();
+            let mpv = st_unrealize.borrow().mpv.clone();
+            if let Some(mpv) = mpv {
+                mpv.destroy_render_context();
+            }
+        });
+    }
+
+    // Keep headerbar synced cleanly across fullscreen transitions without resizing during HUD auto-hide
+    {
+        let ui_fs = ui.clone();
+        let st_fs = state.clone();
+        window.connect_fullscreened_notify(move |win| {
+            let is_fs = win.is_fullscreen();
+            let is_pip = st_fs.borrow().is_pip;
+            ui_fs.header.set_visible(!is_fs && !is_pip);
+            reveal_hud(&ui_fs, &st_fs);
+        });
+    }
+
+    // Track hover on HUD controls and PiP exit button so they stay visible while hovered
+    register_hover_tracking(&controls_box, &state);
+    register_hover_tracking(&exit_pip_btn, &state);
+
+    // Track mouse movement on overlay to show/hide HUD
+    {
+        let motion = EventControllerMotion::new();
+        let ui_m = ui.clone();
+        let st_m = state.clone();
+        motion.connect_motion(move |_, _, _| reveal_hud(&ui_m, &st_m));
+        let ui_e = ui.clone();
+        let st_e = state.clone();
+        motion.connect_enter(move |_, _, _| reveal_hud(&ui_e, &st_e));
+        overlay.add_controller(motion);
+    }
+
+    // Single-click play/pause (debounced on release) + double-click left/right seek & center fullscreen
+    {
+        let click = GestureClick::builder().button(1).build();
+        let ui_press = ui.clone();
+        let st_press = state.clone();
+        click.connect_pressed(move |_, n_press, x, _| {
+            reveal_hud(&ui_press, &st_press);
+            if !st_press.borrow().has_video {
+                return;
+            }
+            if n_press == 2 {
+                cancel_pending_click(&st_press);
+                let width = ui_press.gl_area.width() as f64;
+                match classify_click_zone(x, width) {
+                    ClickZone::Left => seek_relative(&ui_press, &st_press, -SEEK_STEP_SECS, true),
+                    ClickZone::Right => seek_relative(&ui_press, &st_press, SEEK_STEP_SECS, true),
+                    ClickZone::Center => toggle_fullscreen(&ui_press, &st_press),
+                }
+            }
+        });
+
+        let ui_rel = ui.clone();
+        let st_rel = state.clone();
+        click.connect_released(move |_, n_press, _, _| {
+            if n_press != 1 {
+                return;
+            }
+            let (has_video, was_dragging) = {
+                let st = st_rel.borrow();
+                (st.has_video, st.pip_dragging)
+            };
+            if !has_video || was_dragging {
+                return;
+            }
+            cancel_pending_click(&st_rel);
+            let ui_cb = ui_rel.clone();
+            let st_cb = st_rel.clone();
+            let id = glib::timeout_add_local_once(
+                Duration::from_millis(CLICK_DEBOUNCE_MS),
+                move || {
+                    let was_dragging = {
+                        let mut st = st_cb.borrow_mut();
+                        st.click_timeout = None;
+                        st.pip_dragging
+                    };
+                    if !was_dragging {
+                        toggle_play_pause(&ui_cb, &st_cb);
+                    }
+                },
+            );
+            st_rel.borrow_mut().click_timeout = Some(id);
+        });
+        gl_area.add_controller(click);
+    }
+
+    // Draggable window anywhere on video surface while in PiP mode
+    {
+        let drag = GestureDrag::builder().button(1).build();
+        let st_begin = state.clone();
+        drag.connect_drag_begin(move |_, _, _| {
+            st_begin.borrow_mut().pip_dragging = false;
+        });
+        let ui_drag = ui.clone();
+        let st_drag = state.clone();
+        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+            let (is_pip, already_dragging) = {
+                let st = st_drag.borrow();
+                (st.is_pip, st.pip_dragging)
+            };
+            if !is_pip || already_dragging {
+                return;
+            }
+            if offset_x.hypot(offset_y) < PIP_DRAG_THRESHOLD_PX {
+                return;
+            }
+            cancel_pending_click(&st_drag);
+            st_drag.borrow_mut().pip_dragging = true;
+            gesture.set_state(EventSequenceState::Claimed);
+
+            if let (Some((start_x, start_y)), Some(device), Some(surface)) = (
+                gesture.start_point(),
+                gesture.device(),
+                ui_drag.window.surface(),
+            ) {
+                if let Ok(toplevel) = surface.downcast::<Toplevel>() {
+                    let pt = gtk4::graphene::Point::new(
+                        (start_x + offset_x) as f32,
+                        (start_y + offset_y) as f32,
+                    );
+                    let win_pt = ui_drag
+                        .gl_area
+                        .compute_point(&ui_drag.window, &pt)
+                        .unwrap_or(pt);
+                    let (tx, ty) = ui_drag.window.surface_transform();
+                    toplevel.begin_move(
+                        &device,
+                        1,
+                        win_pt.x() as f64 + tx,
+                        win_pt.y() as f64 + ty,
+                        gesture.current_event_time(),
+                    );
+                }
+            }
+        });
+        let st_end = state.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            st_end.borrow_mut().pip_dragging = false;
+        });
+        let st_cancel = state.clone();
+        drag.connect_cancel(move |_, _| {
+            st_cancel.borrow_mut().pip_dragging = false;
+        });
+        gl_area.add_controller(drag);
+    }
+
+    // Dynamic popover menus for Audio, Subtitles, and Playback Speed
+    {
+        let ui_a = ui.clone();
+        let st_a = state.clone();
+        audio_menu_btn.set_create_popup_func(move |btn| {
+            let popover = build_audio_popover(&ui_a, &st_a);
+            btn.set_popover(Some(&popover));
+        });
+    }
+    {
+        let ui_s = ui.clone();
+        let st_s = state.clone();
+        sub_menu_btn.set_create_popup_func(move |btn| {
+            let popover = build_subtitle_popover(&ui_s, &st_s);
+            btn.set_popover(Some(&popover));
+        });
+    }
+    {
+        let ui_sp = ui.clone();
+        let st_sp = state.clone();
+        speed_menu_btn.set_create_popup_func(move |btn| {
+            let popover = build_speed_popover(&ui_sp, &st_sp);
+            btn.set_popover(Some(&popover));
+        });
+    }
 
     // Register single-window open callback for subsequent `connect_open` calls
     {
@@ -755,47 +1653,53 @@ fn build_ui(
         });
     }
 
-    // Play / Pause
+    // Transport buttons
     {
-        let st = state.clone();
-        let play_b = play_btn.clone();
-        play_btn.connect_clicked(move |_| toggle_play_pause(&play_b, &st));
+        let ui_p = ui.clone();
+        let st_p = state.clone();
+        play_btn.connect_clicked(move |_| toggle_play_pause(&ui_p, &st_p));
     }
-
-    // Stop
     {
-        let st = state.clone();
         let ui_stop = ui.clone();
+        let st = state.clone();
         stop_btn.connect_clicked(move |_| {
-            let media = st.borrow().media_file.clone();
-            if let Some(media) = media {
-                media.pause();
-                media.seek(0);
-                update_play_icon(&ui_stop.play_btn, false);
-                set_seek_value(&ui_stop.seek_scale, &st, 0.0);
-                let dur = media.duration();
-                if dur > 0 {
-                    ui_stop
-                        .time_label
-                        .set_text(&format!("00:00 / {}", format_time(dur)));
-                } else {
-                    ui_stop.time_label.set_text("00:00 / 00:00");
-                }
+            save_current_position(&st, false);
+            let (at_eof, last_dur, mpv) = {
+                let mut guard = st.borrow_mut();
+                guard.is_paused = true;
+                (guard.at_eof, guard.last_duration, guard.mpv.clone())
+            };
+            let dur = if at_eof {
+                last_dur
+            } else if let Some(mpv) = mpv {
+                mpv.set_paused(true);
+                mpv.seek_absolute(0.0);
+                mpv.duration()
+            } else {
+                0.0
+            };
+            update_play_icon(&ui_stop.play_btn, false);
+            set_seek_value(&ui_stop.seek_scale, &st, 0.0);
+            if dur > 0.0 {
+                ui_stop
+                    .time_label
+                    .set_text(&format!("00:00 / {}", format_time((dur * 1_000_000.0) as i64)));
+            } else if !at_eof {
+                ui_stop.time_label.set_text("00:00 / 00:00");
             }
+            reveal_hud(&ui_stop, &st);
         });
     }
-
-    // Seek -10s / +10s
     {
+        let ui_b = ui.clone();
         let st = state.clone();
-        back_btn.connect_clicked(move |_| seek_relative(&st, -SEEK_STEP_US));
+        back_btn.connect_clicked(move |_| seek_relative(&ui_b, &st, -SEEK_STEP_SECS, false));
     }
     {
+        let ui_f = ui.clone();
         let st = state.clone();
-        fwd_btn.connect_clicked(move |_| seek_relative(&st, SEEK_STEP_US));
+        fwd_btn.connect_clicked(move |_| seek_relative(&ui_f, &st, SEEK_STEP_SECS, false));
     }
-
-    // Next / Prev
     {
         let ui_next = ui.clone();
         let st_next = state.clone();
@@ -806,8 +1710,6 @@ fn build_ui(
         let st_prev = state.clone();
         prev_btn.connect_clicked(move |_| step_playlist(&ui_prev, &st_prev, -1));
     }
-
-    // Fullscreen button
     {
         let ui_full = ui.clone();
         let st_full = state.clone();
@@ -818,8 +1720,8 @@ fn build_ui(
     {
         let st = state.clone();
         loop_btn.connect_toggled(move |btn| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                media.set_loop(btn.is_active());
+            if let Some(mpv) = st.borrow().mpv.clone() {
+                mpv.set_loop_file(btn.is_active());
             }
         });
     }
@@ -832,16 +1734,16 @@ fn build_ui(
             } else {
                 "audio-volume-high-symbolic"
             });
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                media.set_muted(muted);
+            if let Some(mpv) = st.borrow().mpv.clone() {
+                mpv.set_muted(muted);
             }
         });
     }
     {
         let st = state.clone();
         vol_scale.connect_value_changed(move |scale| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                media.set_volume(scale.value());
+            if let Some(mpv) = st.borrow().mpv.clone() {
+                mpv.set_volume(scale.value());
             }
         });
     }
@@ -849,15 +1751,27 @@ fn build_ui(
     // Seek bar scrub
     {
         let st = state.clone();
+        let ui_seek = ui.clone();
         seek_scale.connect_value_changed(move |scale| {
             if st.borrow().updating_seek {
                 return;
             }
-            if let Some(media) = st.borrow().media_file.clone() {
-                let dur = media.duration();
-                if dur > 0 {
-                    let target = ((scale.value() / 1000.0) * dur as f64) as i64;
-                    media.seek(target);
+            let (at_eof, last_dur) = {
+                let guard = st.borrow();
+                (guard.at_eof, guard.last_duration)
+            };
+            if at_eof {
+                if last_dur > 0.0 {
+                    let target = (scale.value() / 1000.0) * last_dur;
+                    reload_current_video(&ui_seek, &st, Some(target));
+                }
+                return;
+            }
+            if let Some(mpv) = st.borrow().mpv.clone() {
+                let dur = mpv.duration();
+                if dur > 0.0 {
+                    let target = (scale.value() / 1000.0) * dur;
+                    mpv.seek_absolute(target);
                 }
             }
         });
@@ -880,7 +1794,7 @@ fn build_ui(
         exit_pip_btn.connect_clicked(move |_| toggle_pip(&ui_exit, &st_exit, false));
     }
 
-    // Drag-and-drop (supports single or multiple dropped files)
+    // Drag-and-drop (supports videos and external subtitle files)
     {
         let drop_target = DropTarget::new(FileList::static_type(), DragAction::COPY);
         let ui_drop = ui.clone();
@@ -888,17 +1802,51 @@ fn build_ui(
         drop_target.connect_drop(move |_, value, _, _| {
             if let Ok(file_list) = value.get::<FileList>() {
                 let files = file_list.files();
-                if !files.is_empty() {
-                    open_files(&files, &ui_drop, &st_drop);
-                    return true;
+                if files.is_empty() {
+                    return false;
                 }
+                if files.len() == 1 {
+                    if let Some(path) = files[0].path() {
+                        if utils::is_subtitle_file(&path) && st_drop.borrow().has_video {
+                            let path_str = path.to_string_lossy().into_owned();
+                            let mpv = st_drop.borrow().mpv.clone();
+                            let res = mpv
+                                .as_ref()
+                                .map(|m| m.add_subtitle(&path_str, true))
+                                .unwrap_or_else(|| Err("Playback engine unavailable".into()));
+                            match res {
+                                Ok(()) => {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "subtitle".into());
+                                    show_osd(
+                                        &ui_drop.osd_label,
+                                        &st_drop,
+                                        &format!("Loaded subtitle: {name}"),
+                                    );
+                                }
+                                Err(err) => {
+                                    show_osd(
+                                        &ui_drop.osd_label,
+                                        &st_drop,
+                                        &format!("Subtitle error: {err}"),
+                                    );
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+                open_files(&files, &ui_drop, &st_drop);
+                return true;
             }
             false
         });
         window.add_controller(drop_target);
     }
 
-    // Capture-phase keyboard shortcuts so focused buttons/sliders never swallow Space or arrows
+    // Capture-phase keyboard shortcuts (passes navigation through when a popover menu is open)
     {
         let key_ctrl = EventControllerKey::new();
         key_ctrl.set_propagation_phase(PropagationPhase::Capture);
@@ -906,121 +1854,205 @@ fn build_ui(
         let ui_key = ui.clone();
         let st_key = state.clone();
 
-        key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
-            Key::space => {
-                toggle_play_pause(&ui_key.play_btn, &st_key);
-                Propagation::Stop
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if is_any_popover_open(&ui_key) && !matches!(key, Key::Escape) {
+                return Propagation::Proceed;
             }
-            Key::n | Key::N => {
-                step_playlist(&ui_key, &st_key, 1);
-                Propagation::Stop
-            }
-            Key::p | Key::P => {
-                step_playlist(&ui_key, &st_key, -1);
-                Propagation::Stop
-            }
-            Key::s | Key::S => {
-                take_screenshot(&ui_key, &st_key);
-                Propagation::Stop
-            }
-            Key::i | Key::I => {
-                let next_pip = !st_key.borrow().is_pip;
-                toggle_pip(&ui_key, &st_key, next_pip);
-                Propagation::Stop
-            }
-            Key::f | Key::F | Key::F11 => {
-                toggle_fullscreen(&ui_key, &st_key);
-                Propagation::Stop
-            }
-            Key::Escape => {
-                if st_key.borrow().is_pip {
-                    toggle_pip(&ui_key, &st_key, false);
+            match key {
+                Key::space => {
+                    toggle_play_pause(&ui_key, &st_key);
                     Propagation::Stop
-                } else if ui_key.window.is_fullscreen() {
-                    ui_key.window.unfullscreen();
-                    Propagation::Stop
-                } else {
-                    Propagation::Proceed
                 }
+                Key::n | Key::N => {
+                    step_playlist(&ui_key, &st_key, 1);
+                    Propagation::Stop
+                }
+                Key::p | Key::P => {
+                    step_playlist(&ui_key, &st_key, -1);
+                    Propagation::Stop
+                }
+                Key::s | Key::S => {
+                    take_screenshot(&ui_key, &st_key);
+                    Propagation::Stop
+                }
+                Key::a | Key::A => {
+                    cycle_audio_track(&ui_key, &st_key);
+                    Propagation::Stop
+                }
+                Key::v | Key::V => {
+                    cycle_subtitle_track(&ui_key, &st_key);
+                    Propagation::Stop
+                }
+                Key::bracketleft => {
+                    let next = step_speed(st_key.borrow().current_speed, -1);
+                    set_speed(&ui_key, &st_key, next);
+                    Propagation::Stop
+                }
+                Key::bracketright => {
+                    let next = step_speed(st_key.borrow().current_speed, 1);
+                    set_speed(&ui_key, &st_key, next);
+                    Propagation::Stop
+                }
+                Key::BackSpace => {
+                    set_speed(&ui_key, &st_key, 1.0);
+                    Propagation::Stop
+                }
+                Key::i | Key::I => {
+                    let next_pip = !st_key.borrow().is_pip;
+                    toggle_pip(&ui_key, &st_key, next_pip);
+                    Propagation::Stop
+                }
+                Key::f | Key::F | Key::F11 => {
+                    toggle_fullscreen(&ui_key, &st_key);
+                    Propagation::Stop
+                }
+                Key::Escape => {
+                    if is_any_popover_open(&ui_key) {
+                        popdown_all_menus(&ui_key);
+                        Propagation::Stop
+                    } else if st_key.borrow().is_pip {
+                        toggle_pip(&ui_key, &st_key, false);
+                        Propagation::Stop
+                    } else if ui_key.window.is_fullscreen() {
+                        toggle_fullscreen(&ui_key, &st_key);
+                        Propagation::Stop
+                    } else {
+                        Propagation::Proceed
+                    }
+                }
+                Key::Right => {
+                    seek_relative(&ui_key, &st_key, SEEK_STEP_SECS, true);
+                    Propagation::Stop
+                }
+                Key::Left => {
+                    seek_relative(&ui_key, &st_key, -SEEK_STEP_SECS, true);
+                    Propagation::Stop
+                }
+                Key::Up => {
+                    ui_key
+                        .vol_scale
+                        .set_value((ui_key.vol_scale.value() + 0.1).min(1.0));
+                    Propagation::Stop
+                }
+                Key::Down => {
+                    ui_key
+                        .vol_scale
+                        .set_value((ui_key.vol_scale.value() - 0.1).max(0.0));
+                    Propagation::Stop
+                }
+                Key::m | Key::M => {
+                    ui_key.mute_btn.set_active(!ui_key.mute_btn.is_active());
+                    Propagation::Stop
+                }
+                _ => Propagation::Proceed,
             }
-            Key::Right => {
-                seek_relative(&st_key, SEEK_STEP_US);
-                Propagation::Stop
-            }
-            Key::Left => {
-                seek_relative(&st_key, -SEEK_STEP_US);
-                Propagation::Stop
-            }
-            Key::Up => {
-                ui_key
-                    .vol_scale
-                    .set_value((ui_key.vol_scale.value() + 0.1).min(1.0));
-                Propagation::Stop
-            }
-            Key::Down => {
-                ui_key
-                    .vol_scale
-                    .set_value((ui_key.vol_scale.value() - 0.1).max(0.0));
-                Propagation::Stop
-            }
-            Key::m | Key::M => {
-                ui_key.mute_btn.set_active(!ui_key.mute_btn.is_active());
-                Propagation::Stop
-            }
-            _ => Propagation::Proceed,
         });
         window.add_controller(key_ctrl);
     }
 
-    // Periodic UI sync with weak reference guards
+    // Periodic event pump, timeline sync, periodic resume save, and HUD auto-hide
     {
         let st_weak = Rc::downgrade(&state);
-        let seek_weak = seek_scale.downgrade();
-        let time_weak = time_label.downgrade();
+        let ui_weak = ui.clone();
         let win_weak = window.downgrade();
-        let source_id = glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(_win) = win_weak.upgrade() else {
+        let source_id = glib::timeout_add_local(Duration::from_millis(100), move || {
+            let (Some(_win), Some(st)) = (win_weak.upgrade(), st_weak.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
-            let (Some(st), Some(seek_s), Some(time_l)) =
-                (st_weak.upgrade(), seek_weak.upgrade(), time_weak.upgrade())
-            else {
-                return glib::ControlFlow::Break;
-            };
-            let media_opt = st.borrow().media_file.clone();
-            if let Some(media) = media_opt {
-                let cur = media.timestamp();
-                let dur = media.duration();
-                if dur > 0 {
-                    set_seek_value(&seek_s, &st, (cur as f64 / dur as f64) * 1000.0);
-                    time_l.set_text(&format!("{} / {}", format_time(cur), format_time(dur)));
+
+            handle_mpv_events(&ui_weak, &st);
+
+            let (has_video, is_paused, should_save, should_hide_hud) = {
+                let (active_video, paused, mpv) = {
+                    let guard = st.borrow();
+                    (guard.has_video && !guard.at_eof, guard.is_paused, guard.mpv.clone())
+                };
+                if active_video {
+                    let (pos, dur) = match mpv {
+                        Some(mpv) => (mpv.position(), mpv.duration()),
+                        None => (0.0, 0.0),
+                    };
+
+                    let is_scrubbing = ui_weak
+                        .seek_scale
+                        .state_flags()
+                        .contains(gtk4::StateFlags::ACTIVE);
+                    if dur > 0.0 {
+                        if !is_scrubbing {
+                            set_seek_value(&ui_weak.seek_scale, &st, (pos / dur) * 1000.0);
+                        }
+                        ui_weak.time_label.set_text(&format!(
+                            "{} / {}",
+                            format_time((pos * 1_000_000.0) as i64),
+                            format_time((dur * 1_000_000.0) as i64)
+                        ));
+                    } else {
+                        if !is_scrubbing {
+                            set_seek_value(&ui_weak.seek_scale, &st, 0.0);
+                        }
+                        let dur_str = if pos > 0.0 { "--:--" } else { "00:00" };
+                        ui_weak.time_label.set_text(&format!(
+                            "{} / {}",
+                            format_time((pos * 1_000_000.0) as i64),
+                            dur_str
+                        ));
+                    }
+
+                    let guard = st.borrow();
+                    let save_due = guard.current_path.is_some()
+                        && guard.file_loaded
+                        && !guard.is_paused
+                        && guard.last_position_save.elapsed()
+                            >= Duration::from_secs(POSITION_SAVE_INTERVAL_SECS);
+                    let hide_due = guard.has_video
+                        && !guard.is_paused
+                        && guard.hover_count == 0
+                        && !is_any_popover_open(&ui_weak)
+                        && guard.last_motion.elapsed().as_secs_f64() >= HUD_HIDE_DELAY_SECS;
+                    (guard.has_video, guard.is_paused, save_due, hide_due)
                 } else {
-                    set_seek_value(&seek_s, &st, 0.0);
-                    let dur_str = if cur > 0 { "--:--" } else { "00:00" };
-                    time_l.set_text(&format!("{} / {}", format_time(cur), dur_str));
+                    (active_video, paused, false, false)
                 }
+            };
+
+            if should_save {
+                save_current_position(&st, false);
             }
+            if has_video && !is_paused && should_hide_hud {
+                set_hud_visible(&ui_weak, &st, false);
+            }
+
             glib::ControlFlow::Continue
         });
         state.borrow_mut().sync_timeout = Some(source_id);
     }
 
-    // Clean up timers, active media, and open callback on window close
+    // Save position and clean up timers, mpv, and open callback on window close
     {
         let st_close = state.clone();
         let open_ref = open_handler.clone();
+        let gl_close = gl_area.clone();
         window.connect_close_request(move |_| {
             *open_ref.borrow_mut() = None;
-            let mut st = st_close.borrow_mut();
-            if let Some(id) = st.osd_timeout.take() {
-                id.remove();
+            save_current_position(&st_close, false);
+            {
+                let mut st = st_close.borrow_mut();
+                if let Some(id) = st.osd_timeout.take() {
+                    id.remove();
+                }
+                if let Some(id) = st.click_timeout.take() {
+                    id.remove();
+                }
+                if let Some(id) = st.sync_timeout.take() {
+                    id.remove();
+                }
             }
-            if let Some(id) = st.sync_timeout.take() {
-                id.remove();
+            if gl_close.is_realized() {
+                gl_close.make_current();
             }
-            if let Some(media) = st.media_file.take() {
-                media.pause();
-                media.clear();
+            let mpv = st_close.borrow_mut().mpv.take();
+            if let Some(mpv) = mpv {
+                mpv.destroy_render_context();
             }
             Propagation::Proceed
         });
