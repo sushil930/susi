@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gtk4::gdk::{Display, DragAction, FileList, Key, Toplevel};
+use gtk4::gdk::{Display, DragAction, FileList, Key, Texture, Toplevel};
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
@@ -34,6 +34,8 @@ const CLICK_DEBOUNCE_MS: u64 = 250;
 const HUD_HIDE_DELAY_SECS: f64 = 2.5;
 const POSITION_SAVE_INTERVAL_SECS: u64 = 5;
 const PIP_DRAG_THRESHOLD_PX: f64 = 6.0;
+const EMPTY_LOGO_PNG: &[u8] =
+    include_bytes!("../logo-package/png/mark-white-transparent/logo-mark-white-256x256.png");
 
 const APP_CSS: &str = r#"
 .video-stage {
@@ -42,6 +44,10 @@ const APP_CSS: &str = r#"
 
 .empty-state {
     color: rgba(255, 255, 255, 0.55);
+}
+
+.empty-logo {
+    opacity: 0.72;
 }
 
 .control-dock {
@@ -203,6 +209,11 @@ fn default_positions_path() -> PathBuf {
         .join("positions.tsv")
 }
 
+fn load_embedded_logo_texture() -> Option<Texture> {
+    let bytes = glib::Bytes::from_static(EMPTY_LOGO_PNG);
+    Texture::from_bytes(&bytes).ok()
+}
+
 fn load_css() {
     let provider = CssProvider::new();
     provider.load_from_string(APP_CSS);
@@ -228,6 +239,7 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|_| {
         ensure_c_numeric_locale();
         load_css();
+        gtk4::Window::set_default_icon_name(APP_ID);
     });
 
     {
@@ -1160,10 +1172,17 @@ fn build_ui(
     };
 
     // Empty state placeholder overlaid above GLArea until a video is opened
-    let empty_icon = Image::builder()
-        .icon_name("video-x-generic-symbolic")
-        .pixel_size(72)
-        .build();
+    let empty_icon = match load_embedded_logo_texture() {
+        Some(tex) => Image::builder()
+            .paintable(&tex)
+            .pixel_size(96)
+            .css_classes(["empty-logo"])
+            .build(),
+        None => Image::builder()
+            .icon_name("video-x-generic-symbolic")
+            .pixel_size(72)
+            .build(),
+    };
     let empty_text = match &init_err {
         Some(err) => format!("Unable to start playback engine: {err}"),
         None => "Drop a video here or click Open".to_string(),
@@ -1360,6 +1379,7 @@ fn build_ui(
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Fedora Rust Player")
+        .icon_name(APP_ID)
         .default_width(DEFAULT_WIDTH)
         .default_height(DEFAULT_HEIGHT)
         .titlebar(&header)
@@ -2063,4 +2083,15 @@ fn build_ui(
     }
 
     window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_logo_decodes_to_256px_texture() {
+        let texture = load_embedded_logo_texture().expect("embedded PNG logo should decode");
+        assert_eq!((texture.width(), texture.height()), (256, 256));
+    }
 }
