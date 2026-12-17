@@ -1,21 +1,30 @@
+mod utils;
+
 use std::cell::RefCell;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gtk4::gdk::{Display, DragAction, FileList, Key};
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DropTarget,
+    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DropTarget,
     EventControllerKey, FileDialog, FileFilter, HeaderBar, Image, Label, MediaFile, Orientation,
-    Overlay, Picture, Scale, Snapshot, Stack, ToggleButton, gio,
+    Overlay, Picture, PropagationPhase, Scale, Snapshot, Stack, ToggleButton, Align, gio,
+};
+
+use utils::{
+    build_playlist_from_paths, format_time, step_index, unique_screenshot_path,
 };
 
 const APP_ID: &str = "org.fedora.RustPlayer";
 const SEEK_STEP_US: i64 = 10_000_000;
-const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv"];
+const DEFAULT_WIDTH: i32 = 980;
+const DEFAULT_HEIGHT: i32 = 580;
+const PIP_WIDTH: i32 = 420;
+const PIP_HEIGHT: i32 = 236;
 
 const APP_CSS: &str = r#"
 .video-stage {
@@ -75,12 +84,17 @@ const APP_CSS: &str = r#"
 }
 "#;
 
+type OpenFilesCallback = Rc<dyn Fn(&[gio::File])>;
+
 struct PlayerState {
     playlist: Vec<PathBuf>,
     current_index: usize,
     media_file: Option<MediaFile>,
     is_pip: bool,
+    pip_restore_size: Option<(i32, i32)>,
     updating_seek: bool,
+    osd_timeout: Option<glib::SourceId>,
+    sync_timeout: Option<glib::SourceId>,
 }
 
 impl PlayerState {
@@ -90,14 +104,35 @@ impl PlayerState {
             current_index: 0,
             media_file: None,
             is_pip: false,
+            pip_restore_size: None,
             updating_seek: false,
+            osd_timeout: None,
+            sync_timeout: None,
         }
     }
 }
 
+#[derive(Clone)]
+struct PlayerUi {
+    window: ApplicationWindow,
+    header: HeaderBar,
+    controls_box: GtkBox,
+    picture: Picture,
+    stage_stack: Stack,
+    play_btn: Button,
+    loop_btn: ToggleButton,
+    mute_btn: ToggleButton,
+    pip_btn: ToggleButton,
+    exit_pip_btn: Button,
+    vol_scale: Scale,
+    seek_scale: Scale,
+    time_label: Label,
+    osd_label: Label,
+}
+
 fn load_css() {
     let provider = CssProvider::new();
-    provider.load_from_data(APP_CSS);
+    provider.load_from_string(APP_CSS);
     if let Some(display) = Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
@@ -113,108 +148,245 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
+    let open_handler: Rc<RefCell<Option<OpenFilesCallback>>> = Rc::new(RefCell::new(None));
+
     app.connect_startup(|_| load_css());
-    app.connect_activate(|app| build_ui(app, None));
-    app.connect_open(|app, files, _| {
-        let first_file = files.first().cloned();
-        build_ui(app, first_file);
-    });
+
+    {
+        let handler_ref = open_handler.clone();
+        app.connect_activate(move |app| {
+            if let Some(win) = app.active_window() {
+                win.present();
+            } else {
+                build_ui(app, &[], &handler_ref);
+            }
+        });
+    }
+
+    {
+        let handler_ref = open_handler.clone();
+        app.connect_open(move |app, files, _| {
+            let existing_cb = handler_ref.borrow().clone();
+            if app.active_window().is_some() {
+                if let Some(cb) = existing_cb {
+                    cb(files);
+                    return;
+                }
+            }
+            build_ui(app, files, &handler_ref);
+        });
+    }
 
     app.run()
 }
 
-fn is_video_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| VIDEO_EXTS.contains(&ext.to_lowercase().as_str()))
-        .unwrap_or(false)
+fn is_current_media(state: &Rc<RefCell<PlayerState>>, media: &MediaFile) -> bool {
+    state
+        .borrow()
+        .media_file
+        .as_ref()
+        .is_some_and(|active| active == media)
 }
 
-fn scan_folder(path: &Path) -> (Vec<PathBuf>, usize) {
-    let mut files: Vec<PathBuf> = path
-        .parent()
-        .and_then(|dir| fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && is_video_file(p))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    files.sort();
-    let idx = files.iter().position(|p| p == path).unwrap_or(0);
-    if files.is_empty() {
-        files.push(path.to_path_buf());
-    }
-    (files, idx)
+fn set_seek_value(seek_scale: &Scale, state: &Rc<RefCell<PlayerState>>, value: f64) {
+    state.borrow_mut().updating_seek = true;
+    seek_scale.set_value(value);
+    state.borrow_mut().updating_seek = false;
 }
 
-fn format_time(us: i64) -> String {
-    let total_secs = (us.max(0) / 1_000_000) as u64;
-    let hours = total_secs / 3600;
-    let mins = (total_secs % 3600) / 60;
-    let secs = total_secs % 60;
-    if hours > 0 {
-        format!("{hours:02}:{mins:02}:{secs:02}")
+fn update_play_icon(play_btn: &Button, is_playing: bool) {
+    play_btn.set_icon_name(if is_playing {
+        "media-playback-pause-symbolic"
     } else {
-        format!("{mins:02}:{secs:02}")
-    }
-}
-
-fn show_osd(label: &Label, text: &str) {
-    label.set_text(text);
-    label.set_visible(true);
-    let label_clone = label.clone();
-    glib::timeout_add_local_once(Duration::from_secs(2), move || {
-        label_clone.set_visible(false);
+        "media-playback-start-symbolic"
     });
 }
 
-fn load_video(
-    file: &gio::File,
-    picture: &Picture,
-    stage_stack: &Stack,
-    window: &ApplicationWindow,
-    play_btn: &Button,
-    loop_btn: &ToggleButton,
-    vol_scale: &Scale,
-    state: &Rc<RefCell<PlayerState>>,
-    rescan_folder: bool,
-) {
-    if let Some(path) = file.path() {
-        if rescan_folder {
-            let (playlist, idx) = scan_folder(&path);
-            let mut st = state.borrow_mut();
-            st.playlist = playlist;
-            st.current_index = idx;
+fn toggle_play_pause(play_btn: &Button, state: &Rc<RefCell<PlayerState>>) {
+    let media = state.borrow().media_file.clone();
+    if let Some(media) = media {
+        if media.is_playing() {
+            media.pause();
+            update_play_icon(play_btn, false);
+        } else {
+            media.play();
+            update_play_icon(play_btn, true);
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            window.set_title(Some(&format!("{name} — Fedora Rust Player")));
+    }
+}
+
+fn seek_relative(state: &Rc<RefCell<PlayerState>>, delta_us: i64) {
+    if let Some(media) = state.borrow().media_file.clone() {
+        let raw_target = (media.timestamp() + delta_us).max(0);
+        let dur = media.duration();
+        let target = if dur > 0 { raw_target.min(dur) } else { raw_target };
+        media.seek(target);
+    }
+}
+
+fn toggle_fullscreen(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    if ui.window.is_fullscreen() {
+        ui.window.unfullscreen();
+    } else {
+        toggle_pip(ui, state, false);
+        ui.window.fullscreen();
+    }
+}
+
+fn show_osd(label: &Label, state: &Rc<RefCell<PlayerState>>, text: &str) {
+    if let Some(source_id) = state.borrow_mut().osd_timeout.take() {
+        source_id.remove();
+    }
+
+    label.set_text(text);
+    label.set_visible(true);
+
+    let label_weak = label.downgrade();
+    let state_weak = Rc::downgrade(state);
+    let source_id = glib::timeout_add_local_once(Duration::from_secs(2), move || {
+        if let Some(st) = state_weak.upgrade() {
+            st.borrow_mut().osd_timeout = None;
         }
+        if let Some(lbl) = label_weak.upgrade() {
+            lbl.set_visible(false);
+        }
+    });
+    state.borrow_mut().osd_timeout = Some(source_id);
+}
+
+fn load_video(file: &gio::File, ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    if let Some(name) = file
+        .path()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| file.basename().map(|b| b.to_string_lossy().into_owned()))
+    {
+        ui.window
+            .set_title(Some(&format!("{name} — Fedora Rust Player")));
     }
 
     if let Some(old) = state.borrow_mut().media_file.take() {
         old.pause();
+        old.clear();
     }
 
-    let media = MediaFile::for_file(file);
-    media.set_loop(loop_btn.is_active());
-    media.set_volume(vol_scale.value());
-    media.play();
+    set_seek_value(&ui.seek_scale, state, 0.0);
+    ui.time_label.set_text("00:00 / 00:00");
 
-    picture.set_paintable(Some(&media));
-    stage_stack.set_visible_child_name("video");
-    play_btn.set_icon_name("media-playback-pause-symbolic");
-    state.borrow_mut().media_file = Some(media);
+    let media = MediaFile::for_file(file);
+    media.set_loop(ui.loop_btn.is_active());
+    media.set_volume(ui.vol_scale.value());
+    media.set_muted(ui.mute_btn.is_active());
+
+    state.borrow_mut().media_file = Some(media.clone());
+
+    // Keep play/pause button synchronized with actual playback state
+    {
+        let st = state.clone();
+        let play_btn = ui.play_btn.clone();
+        media.connect_playing_notify(move |m| {
+            if is_current_media(&st, m) {
+                update_play_icon(&play_btn, m.is_playing());
+            }
+        });
+    }
+
+    // Update duration immediately when metadata becomes available
+    {
+        let st = state.clone();
+        let time_label = ui.time_label.clone();
+        media.connect_duration_notify(move |m| {
+            if is_current_media(&st, m) {
+                let dur = m.duration();
+                if dur > 0 {
+                    time_label.set_text(&format!(
+                        "{} / {}",
+                        format_time(m.timestamp()),
+                        format_time(dur)
+                    ));
+                }
+            }
+        });
+    }
+
+    // Auto-advance playlist or reset play icon on end-of-stream
+    {
+        let st = state.clone();
+        let ui_clone = ui.clone();
+        media.connect_ended_notify(move |m| {
+            if !is_current_media(&st, m) || !m.is_ended() || m.is_loop() {
+                return;
+            }
+            let next_path = {
+                let mut guard = st.borrow_mut();
+                if guard.current_index + 1 < guard.playlist.len() {
+                    guard.current_index += 1;
+                    Some(guard.playlist[guard.current_index].clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(path) = next_path {
+                let ui_idle = ui_clone.clone();
+                let st_idle = st.clone();
+                glib::idle_add_local_once(move || {
+                    let next_file = gio::File::for_path(path);
+                    load_video(&next_file, &ui_idle, &st_idle);
+                });
+            } else {
+                update_play_icon(&ui_clone.play_btn, false);
+            }
+        });
+    }
+
+    // Surface playback errors to the user via OSD
+    {
+        let st = state.clone();
+        let ui_clone = ui.clone();
+        media.connect_error_notify(move |m| {
+            if !is_current_media(&st, m) {
+                return;
+            }
+            if let Some(err) = m.error() {
+                update_play_icon(&ui_clone.play_btn, false);
+                show_osd(&ui_clone.osd_label, &st, &format!("Playback error: {err}"));
+            }
+        });
+    }
+
+    ui.picture.set_paintable(Some(&media));
+    ui.stage_stack.set_visible_child_name("video");
+    update_play_icon(&ui.play_btn, true);
+    media.play();
 }
 
-fn take_screenshot(
-    window: &ApplicationWindow,
-    state: &Rc<RefCell<PlayerState>>,
-    osd_label: &Label,
-) {
+fn open_files(files: &[gio::File], ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
+    if files.is_empty() {
+        return;
+    }
+
+    let local_paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+    if let Some((playlist, idx)) = build_playlist_from_paths(&local_paths) {
+        let target_path = playlist[idx].clone();
+        {
+            let mut st = state.borrow_mut();
+            st.playlist = playlist;
+            st.current_index = idx;
+        }
+        let target_file = gio::File::for_path(target_path);
+        load_video(&target_file, ui, state);
+    } else if let Some(first) = files.first() {
+        {
+            let mut st = state.borrow_mut();
+            st.playlist.clear();
+            st.current_index = 0;
+        }
+        load_video(first, ui, state);
+    }
+
+    ui.window.present();
+}
+
+fn take_screenshot(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>) {
     let media = match state.borrow().media_file.clone() {
         Some(m) => m,
         None => return,
@@ -223,39 +395,136 @@ fn take_screenshot(
     let width = media.intrinsic_width() as f64;
     let height = media.intrinsic_height() as f64;
     if width <= 0.0 || height <= 0.0 {
+        show_osd(&ui.osd_label, state, "No video frame available");
         return;
     }
 
-    let Some(renderer) = window.native().and_then(|n| n.renderer()) else {
+    let Some(renderer) = ui.window.native().and_then(|n| n.renderer()) else {
+        show_osd(&ui.osd_label, state, "Screenshot failed");
         return;
     };
 
     let snapshot = Snapshot::new();
     media.snapshot(&snapshot, width, height);
     let Some(node) = snapshot.to_node() else {
+        show_osd(&ui.osd_label, state, "Screenshot failed");
         return;
     };
 
     let texture = renderer.render_texture(&node, None);
+    let bytes = texture.save_to_png_bytes();
+
     let mut dir = glib::user_special_dir(glib::UserDirectory::Pictures)
         .unwrap_or_else(|| PathBuf::from("."));
     dir.push("Screenshots");
-    let _ = fs::create_dir_all(&dir);
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let out_path = dir.join(format!("player_shot_{ts}.png"));
+    let osd_weak = ui.osd_label.downgrade();
+    let state_weak = Rc::downgrade(state);
 
-    if texture.save_to_png(&out_path).is_ok() {
-        show_osd(osd_label, &format!("Saved screenshot: player_shot_{ts}.png"));
+    glib::MainContext::default().spawn_local(async move {
+        let write_result = gio::spawn_blocking(move || -> std::io::Result<String> {
+            fs::create_dir_all(&dir)?;
+            let out_path = unique_screenshot_path(&dir);
+            fs::write(&out_path, bytes.as_ref())?;
+            let filename = out_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("screenshot.png"));
+            Ok(filename)
+        })
+        .await;
+
+        if let (Some(osd), Some(st)) = (osd_weak.upgrade(), state_weak.upgrade()) {
+            match write_result {
+                Ok(Ok(filename)) => {
+                    show_osd(&osd, &st, &format!("Saved screenshot: {filename}"));
+                }
+                _ => {
+                    show_osd(&osd, &st, "Screenshot failed");
+                }
+            }
+        }
+    });
+}
+
+fn toggle_pip(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, enable: bool) {
+    if state.borrow().is_pip == enable {
+        return;
+    }
+
+    if enable {
+        let is_maximized = ui.window.is_maximized();
+        let is_fullscreen = ui.window.is_fullscreen();
+        let prev_size = if !is_maximized && !is_fullscreen {
+            let (w, h) = (ui.window.width(), ui.window.height());
+            if w > 0 && h > 0 {
+                Some((w, h))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        {
+            let mut st = state.borrow_mut();
+            st.is_pip = true;
+            if prev_size.is_some() {
+                st.pip_restore_size = prev_size;
+            }
+        }
+
+        ui.header.set_visible(false);
+        ui.controls_box.set_visible(false);
+        ui.exit_pip_btn.set_visible(true);
+        if !ui.pip_btn.is_active() {
+            ui.pip_btn.set_active(true);
+        }
+
+        if is_fullscreen {
+            ui.window.unfullscreen();
+        }
+        if is_maximized {
+            ui.window.unmaximize();
+        }
+        ui.window.set_default_size(PIP_WIDTH, PIP_HEIGHT);
     } else {
-        show_osd(osd_label, "Screenshot failed");
+        let restore_size = {
+            let mut st = state.borrow_mut();
+            st.is_pip = false;
+            st.pip_restore_size
+                .take()
+                .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+        };
+
+        ui.header.set_visible(true);
+        ui.controls_box.set_visible(true);
+        ui.exit_pip_btn.set_visible(false);
+        if ui.pip_btn.is_active() {
+            ui.pip_btn.set_active(false);
+        }
+        ui.window.set_default_size(restore_size.0, restore_size.1);
     }
 }
 
-fn build_ui(app: &Application, initial_file: Option<gio::File>) {
+fn step_playlist(ui: &PlayerUi, state: &Rc<RefCell<PlayerState>>, delta: isize) {
+    let next_path = {
+        let mut st = state.borrow_mut();
+        let Some(next_idx) = step_index(st.current_index, st.playlist.len(), delta) else {
+            return;
+        };
+        st.current_index = next_idx;
+        st.playlist[next_idx].clone()
+    };
+    let file = gio::File::for_path(next_path);
+    load_video(&file, ui, state);
+}
+
+fn build_ui(
+    app: &Application,
+    initial_files: &[gio::File],
+    open_handler: &Rc<RefCell<Option<OpenFilesCallback>>>,
+) {
     let state = Rc::new(RefCell::new(PlayerState::new()));
 
     // Empty state placeholder
@@ -428,74 +697,42 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Fedora Rust Player")
-        .default_width(980)
-        .default_height(580)
+        .default_width(DEFAULT_WIDTH)
+        .default_height(DEFAULT_HEIGHT)
         .titlebar(&header)
         .child(&overlay)
         .build();
 
-    // Toggle PiP mode
-    let toggle_pip = {
-        let window = window.clone();
-        let header = header.clone();
-        let controls_box = controls_box.clone();
-        let exit_pip_btn = exit_pip_btn.clone();
-        let pip_btn = pip_btn.clone();
-        let state = state.clone();
-        move |enable: bool| {
-            state.borrow_mut().is_pip = enable;
-            header.set_visible(!enable);
-            controls_box.set_visible(!enable);
-            exit_pip_btn.set_visible(enable);
-            if pip_btn.is_active() != enable {
-                pip_btn.set_active(enable);
-            }
-            if enable {
-                window.unfullscreen();
-                window.set_default_size(420, 236);
-            } else {
-                window.set_default_size(980, 580);
-            }
-        }
+    let ui = PlayerUi {
+        window: window.clone(),
+        header: header.clone(),
+        controls_box: controls_box.clone(),
+        picture: picture.clone(),
+        stage_stack: stage_stack.clone(),
+        play_btn: play_btn.clone(),
+        loop_btn: loop_btn.clone(),
+        mute_btn: mute_btn.clone(),
+        pip_btn: pip_btn.clone(),
+        exit_pip_btn: exit_pip_btn.clone(),
+        vol_scale: vol_scale.clone(),
+        seek_scale: seek_scale.clone(),
+        time_label: time_label.clone(),
+        osd_label: osd_label.clone(),
     };
 
-    // Step Next (+1) or Prev (-1)
-    let step_playlist = {
-        let picture = picture.clone();
-        let stack = stage_stack.clone();
-        let window = window.clone();
-        let play_btn = play_btn.clone();
-        let loop_btn = loop_btn.clone();
-        let vol_scale = vol_scale.clone();
-        let state = state.clone();
-        move |delta: isize| {
-            let next_path = {
-                let mut st = state.borrow_mut();
-                if st.playlist.is_empty() {
-                    return;
-                }
-                let len = st.playlist.len() as isize;
-                st.current_index = ((st.current_index as isize + delta).rem_euclid(len)) as usize;
-                st.playlist[st.current_index].clone()
-            };
-            let file = gio::File::for_path(next_path);
-            load_video(
-                &file, &picture, &stack, &window, &play_btn, &loop_btn, &vol_scale, &state, false,
-            );
-        }
-    };
+    // Register single-window open callback for subsequent `connect_open` calls
+    {
+        let ui_open = ui.clone();
+        let st_open = state.clone();
+        *open_handler.borrow_mut() = Some(Rc::new(move |files: &[gio::File]| {
+            open_files(files, &ui_open, &st_open);
+        }));
+    }
 
     // Open file dialog
     {
-        let (win, pic, stack, play_b, loop_b, vol_s, st) = (
-            window.clone(),
-            picture.clone(),
-            stage_stack.clone(),
-            play_btn.clone(),
-            loop_btn.clone(),
-            vol_scale.clone(),
-            state.clone(),
-        );
+        let ui_open = ui.clone();
+        let st_open = state.clone();
         open_btn.connect_clicked(move |_| {
             let filter = FileFilter::new();
             filter.set_name(Some("Video Files"));
@@ -508,20 +745,11 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
                 .filters(&filters)
                 .build();
 
-            let (win_i, pic_i, stack_i, play_i, loop_i, vol_i, st_i) = (
-                win.clone(),
-                pic.clone(),
-                stack.clone(),
-                play_b.clone(),
-                loop_b.clone(),
-                vol_s.clone(),
-                st.clone(),
-            );
-            dialog.open(Some(&win), gio::Cancellable::NONE, move |res| {
+            let ui_i = ui_open.clone();
+            let st_i = st_open.clone();
+            dialog.open(Some(&ui_open.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res {
-                    load_video(
-                        &file, &pic_i, &stack_i, &win_i, &play_i, &loop_i, &vol_i, &st_i, true,
-                    );
+                    open_files(&[file], &ui_i, &st_i);
                 }
             });
         });
@@ -531,28 +759,28 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
     {
         let st = state.clone();
         let play_b = play_btn.clone();
-        play_btn.connect_clicked(move |_| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                if media.is_playing() {
-                    media.pause();
-                    play_b.set_icon_name("media-playback-start-symbolic");
-                } else {
-                    media.play();
-                    play_b.set_icon_name("media-playback-pause-symbolic");
-                }
-            }
-        });
+        play_btn.connect_clicked(move |_| toggle_play_pause(&play_b, &st));
     }
 
     // Stop
     {
         let st = state.clone();
-        let play_b = play_btn.clone();
+        let ui_stop = ui.clone();
         stop_btn.connect_clicked(move |_| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
+            let media = st.borrow().media_file.clone();
+            if let Some(media) = media {
                 media.pause();
                 media.seek(0);
-                play_b.set_icon_name("media-playback-start-symbolic");
+                update_play_icon(&ui_stop.play_btn, false);
+                set_seek_value(&ui_stop.seek_scale, &st, 0.0);
+                let dur = media.duration();
+                if dur > 0 {
+                    ui_stop
+                        .time_label
+                        .set_text(&format!("00:00 / {}", format_time(dur)));
+                } else {
+                    ui_stop.time_label.set_text("00:00 / 00:00");
+                }
             }
         });
     }
@@ -560,43 +788,30 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
     // Seek -10s / +10s
     {
         let st = state.clone();
-        back_btn.connect_clicked(move |_| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                media.seek((media.timestamp() - SEEK_STEP_US).max(0));
-            }
-        });
+        back_btn.connect_clicked(move |_| seek_relative(&st, -SEEK_STEP_US));
     }
     {
         let st = state.clone();
-        fwd_btn.connect_clicked(move |_| {
-            if let Some(media) = st.borrow().media_file.as_ref() {
-                media.seek((media.timestamp() + SEEK_STEP_US).min(media.duration()));
-            }
-        });
+        fwd_btn.connect_clicked(move |_| seek_relative(&st, SEEK_STEP_US));
     }
 
     // Next / Prev
     {
-        let step = step_playlist.clone();
-        next_btn.connect_clicked(move |_| step(1));
+        let ui_next = ui.clone();
+        let st_next = state.clone();
+        next_btn.connect_clicked(move |_| step_playlist(&ui_next, &st_next, 1));
     }
     {
-        let step = step_playlist.clone();
-        prev_btn.connect_clicked(move |_| step(-1));
+        let ui_prev = ui.clone();
+        let st_prev = state.clone();
+        prev_btn.connect_clicked(move |_| step_playlist(&ui_prev, &st_prev, -1));
     }
 
     // Fullscreen button
     {
-        let win = window.clone();
-        let toggle = toggle_pip.clone();
-        full_btn.connect_clicked(move |_| {
-            if win.is_fullscreen() {
-                win.unfullscreen();
-            } else {
-                toggle(false);
-                win.fullscreen();
-            }
-        });
+        let ui_full = ui.clone();
+        let st_full = state.clone();
+        full_btn.connect_clicked(move |_| toggle_fullscreen(&ui_full, &st_full));
     }
 
     // Loop, Mute, Volume
@@ -638,7 +853,7 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
             if st.borrow().updating_seek {
                 return;
             }
-            if let Some(media) = st.borrow().media_file.as_ref() {
+            if let Some(media) = st.borrow().media_file.clone() {
                 let dur = media.duration();
                 if dur > 0 {
                     let target = ((scale.value() / 1000.0) * dur as f64) as i64;
@@ -650,34 +865,31 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
 
     // Screenshot & PiP
     {
-        let (win, st, osd) = (window.clone(), state.clone(), osd_label.clone());
-        shot_btn.connect_clicked(move |_| take_screenshot(&win, &st, &osd));
+        let ui_shot = ui.clone();
+        let st_shot = state.clone();
+        shot_btn.connect_clicked(move |_| take_screenshot(&ui_shot, &st_shot));
     }
     {
-        let toggle = toggle_pip.clone();
-        pip_btn.connect_toggled(move |btn| toggle(btn.is_active()));
+        let ui_pip = ui.clone();
+        let st_pip = state.clone();
+        pip_btn.connect_toggled(move |btn| toggle_pip(&ui_pip, &st_pip, btn.is_active()));
     }
     {
-        let toggle = toggle_pip.clone();
-        exit_pip_btn.connect_clicked(move |_| toggle(false));
+        let ui_exit = ui.clone();
+        let st_exit = state.clone();
+        exit_pip_btn.connect_clicked(move |_| toggle_pip(&ui_exit, &st_exit, false));
     }
 
-    // Drag-and-drop
+    // Drag-and-drop (supports single or multiple dropped files)
     {
         let drop_target = DropTarget::new(FileList::static_type(), DragAction::COPY);
-        let (pic, stack, win, play_b, loop_b, vol_s, st) = (
-            picture.clone(),
-            stage_stack.clone(),
-            window.clone(),
-            play_btn.clone(),
-            loop_btn.clone(),
-            vol_scale.clone(),
-            state.clone(),
-        );
+        let ui_drop = ui.clone();
+        let st_drop = state.clone();
         drop_target.connect_drop(move |_, value, _, _| {
             if let Ok(file_list) = value.get::<FileList>() {
-                if let Some(file) = file_list.files().first() {
-                    load_video(file, &pic, &stack, &win, &play_b, &loop_b, &vol_s, &st, true);
+                let files = file_list.files();
+                if !files.is_empty() {
+                    open_files(&files, &ui_drop, &st_drop);
                     return true;
                 }
             }
@@ -686,84 +898,73 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
         window.add_controller(drop_target);
     }
 
-    // Keyboard shortcuts
+    // Capture-phase keyboard shortcuts so focused buttons/sliders never swallow Space or arrows
     {
         let key_ctrl = EventControllerKey::new();
-        let (st, win, play_b, vol_s, mute_b, osd) = (
-            state.clone(),
-            window.clone(),
-            play_btn.clone(),
-            vol_scale.clone(),
-            mute_btn.clone(),
-            osd_label.clone(),
-        );
-        let step = step_playlist.clone();
-        let toggle = toggle_pip.clone();
+        key_ctrl.set_propagation_phase(PropagationPhase::Capture);
+
+        let ui_key = ui.clone();
+        let st_key = state.clone();
 
         key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
             Key::space => {
-                play_b.emit_clicked();
+                toggle_play_pause(&ui_key.play_btn, &st_key);
                 Propagation::Stop
             }
             Key::n | Key::N => {
-                step(1);
+                step_playlist(&ui_key, &st_key, 1);
                 Propagation::Stop
             }
             Key::p | Key::P => {
-                step(-1);
+                step_playlist(&ui_key, &st_key, -1);
                 Propagation::Stop
             }
             Key::s | Key::S => {
-                take_screenshot(&win, &st, &osd);
+                take_screenshot(&ui_key, &st_key);
                 Propagation::Stop
             }
             Key::i | Key::I => {
-                let next_pip = !st.borrow().is_pip;
-                toggle(next_pip);
+                let next_pip = !st_key.borrow().is_pip;
+                toggle_pip(&ui_key, &st_key, next_pip);
                 Propagation::Stop
             }
             Key::f | Key::F | Key::F11 => {
-                if win.is_fullscreen() {
-                    win.unfullscreen();
-                } else {
-                    toggle(false);
-                    win.fullscreen();
-                }
+                toggle_fullscreen(&ui_key, &st_key);
                 Propagation::Stop
             }
             Key::Escape => {
-                if st.borrow().is_pip {
-                    toggle(false);
+                if st_key.borrow().is_pip {
+                    toggle_pip(&ui_key, &st_key, false);
                     Propagation::Stop
-                } else if win.is_fullscreen() {
-                    win.unfullscreen();
+                } else if ui_key.window.is_fullscreen() {
+                    ui_key.window.unfullscreen();
                     Propagation::Stop
                 } else {
                     Propagation::Proceed
                 }
             }
             Key::Right => {
-                if let Some(m) = st.borrow().media_file.as_ref() {
-                    m.seek((m.timestamp() + SEEK_STEP_US).min(m.duration()));
-                }
+                seek_relative(&st_key, SEEK_STEP_US);
                 Propagation::Stop
             }
             Key::Left => {
-                if let Some(m) = st.borrow().media_file.as_ref() {
-                    m.seek((m.timestamp() - SEEK_STEP_US).max(0));
-                }
+                seek_relative(&st_key, -SEEK_STEP_US);
                 Propagation::Stop
             }
             Key::Up => {
-                vol_s.set_value((vol_s.value() + 0.1).min(1.0));
+                ui_key
+                    .vol_scale
+                    .set_value((ui_key.vol_scale.value() + 0.1).min(1.0));
                 Propagation::Stop
             }
             Key::Down => {
-                vol_s.set_value((vol_s.value() - 0.1).max(0.0));
+                ui_key
+                    .vol_scale
+                    .set_value((ui_key.vol_scale.value() - 0.1).max(0.0));
                 Propagation::Stop
             }
             Key::m | Key::M => {
-                mute_b.set_active(!mute_b.is_active());
+                ui_key.mute_btn.set_active(!ui_key.mute_btn.is_active());
                 Propagation::Stop
             }
             _ => Propagation::Proceed,
@@ -771,39 +972,62 @@ fn build_ui(app: &Application, initial_file: Option<gio::File>) {
         window.add_controller(key_ctrl);
     }
 
-    // Periodic UI sync
+    // Periodic UI sync with weak reference guards
     {
-        let st = state.clone();
-        let seek_s = seek_scale.clone();
-        let time_l = time_label.clone();
-        glib::timeout_add_local(Duration::from_millis(250), move || {
+        let st_weak = Rc::downgrade(&state);
+        let seek_weak = seek_scale.downgrade();
+        let time_weak = time_label.downgrade();
+        let win_weak = window.downgrade();
+        let source_id = glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(_win) = win_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let (Some(st), Some(seek_s), Some(time_l)) =
+                (st_weak.upgrade(), seek_weak.upgrade(), time_weak.upgrade())
+            else {
+                return glib::ControlFlow::Break;
+            };
             let media_opt = st.borrow().media_file.clone();
             if let Some(media) = media_opt {
                 let cur = media.timestamp();
                 let dur = media.duration();
                 if dur > 0 {
-                    st.borrow_mut().updating_seek = true;
-                    seek_s.set_value((cur as f64 / dur as f64) * 1000.0);
-                    st.borrow_mut().updating_seek = false;
+                    set_seek_value(&seek_s, &st, (cur as f64 / dur as f64) * 1000.0);
                     time_l.set_text(&format!("{} / {}", format_time(cur), format_time(dur)));
+                } else {
+                    set_seek_value(&seek_s, &st, 0.0);
+                    let dur_str = if cur > 0 { "--:--" } else { "00:00" };
+                    time_l.set_text(&format!("{} / {}", format_time(cur), dur_str));
                 }
             }
             glib::ControlFlow::Continue
         });
+        state.borrow_mut().sync_timeout = Some(source_id);
     }
 
-    if let Some(file) = initial_file {
-        load_video(
-            &file,
-            &picture,
-            &stage_stack,
-            &window,
-            &play_btn,
-            &loop_btn,
-            &vol_scale,
-            &state,
-            true,
-        );
+    // Clean up timers, active media, and open callback on window close
+    {
+        let st_close = state.clone();
+        let open_ref = open_handler.clone();
+        window.connect_close_request(move |_| {
+            *open_ref.borrow_mut() = None;
+            let mut st = st_close.borrow_mut();
+            if let Some(id) = st.osd_timeout.take() {
+                id.remove();
+            }
+            if let Some(id) = st.sync_timeout.take() {
+                id.remove();
+            }
+            if let Some(media) = st.media_file.take() {
+                media.pause();
+                media.clear();
+            }
+            Propagation::Proceed
+        });
+    }
+
+    if !initial_files.is_empty() {
+        open_files(initial_files, &ui, &state);
     }
 
     window.present();
